@@ -56,6 +56,8 @@ ENABLE_LTO="${ENABLE_LTO:-0}"
 KEEP_DEBUG="${KEEP_DEBUG:-0}"
 BUILD_KERNEL="${BUILD_KERNEL:-0}"
 BUILD_ISO="${BUILD_ISO:-1}"
+INSTALL_FIRMWARE="${INSTALL_FIRMWARE:-1}"
+FIRMWARE_COMPRESS="${FIRMWARE_COMPRESS:-none}"
 SKIP_DEPS="${SKIP_DEPS:-0}"
 SKIP_TOOLCHAIN_TARBALL="${SKIP_TOOLCHAIN_TARBALL:-0}"
 CLEAN_STAGE2="${CLEAN_STAGE2:-0}"
@@ -156,12 +158,14 @@ VER_DIFFUTILS="3.12"
 VER_FINDUTILS="4.10.0"
 VER_GREP="3.12"
 VER_FASTFETCH="2.72.0"
+VER_LINUX_FIRMWARE="20261124"
 
 # ─── Rootfs Template & Source Mirrors ────────────────────────────────────────
 ROOTFS_TEMPLATE_URL="${ROOTFS_TEMPLATE_URL:-https://cdn.mochilinux.org/mcrootfs.tar.xz}"
 
 GNU_MIRROR="${GNU_MIRROR:-https://mirror.cyberbits.asia/gnu}"
 KERNEL_MIRROR="${KERNEL_MIRROR:-https://cdn.kernel.org/pub/linux/kernel}"
+FIRMWARE_MIRROR="${FIRMWARE_MIRROR:-https://cdn.kernel.org/pub/linux/kernel/firmware}"
 
 GNU_FALLBACK_MIRRORS=(
   "https://ftpmirror.gnu.org/gnu"
@@ -189,6 +193,9 @@ declare -A URLS=(
   ["grep-${VER_GREP}.tar.xz"]="${GNU_MIRROR}/grep/grep-${VER_GREP}.tar.xz"
   ["fastfetch-${VER_FASTFETCH}.tar.gz"]="https://github.com/fastfetch-cli/fastfetch/archive/refs/tags/${VER_FASTFETCH}.tar.gz"
 )
+if [[ "${INSTALL_FIRMWARE}" == "1" ]]; then
+  URLS["linux-firmware-${VER_LINUX_FIRMWARE}.tar.xz"]="${FIRMWARE_MIRROR}/linux-firmware-${VER_LINUX_FIRMWARE}.tar.xz"
+fi
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
 need_cmd()  { command -v "$1" &>/dev/null || die "Required command not found: $1 — run step 2 (install deps) first."; }
@@ -289,7 +296,7 @@ step_install_deps() {
       base-devel gcc make cmake aria2 wget texinfo python python-pip
       bison flex gawk bc libmpc mpfr gmp isl xz zstd lzip rsync git
       patch help2man autoconf automake libtool diffutils file ccache
-      cpio pigz xorriso mtools grub ncurses util-linux libelf openssl
+      cpio pigz xorriso mtools grub ncurses util-linux libelf openssl parallel rdfind
     )
     log "Detected pacman — updating database..."
     ${SUDO} pacman -Sy --noconfirm
@@ -305,7 +312,7 @@ step_install_deps() {
       xz-utils zstd lzip rsync git ccache
       patch help2man autoconf automake libtool diffutils file
       cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-efi-ia32-bin grub-common
-      ncurses-bin util-linux libelf-dev libssl-dev
+      ncurses-bin util-linux libelf-dev libssl-dev parallel rdfind
     )
     log "Detected apt-get — updating package lists..."
     ${SUDO} apt-get update -y
@@ -321,7 +328,7 @@ step_install_deps() {
       xz zstd lzip rsync git ccache
       patch help2man autoconf automake libtool diffutils file
       cpio pigz xorriso mtools grub2-tools-minimal grub2-pc-modules grub2-efi-x64-modules
-      ncurses util-linux elfutils-libelf-devel openssl-devel
+      ncurses util-linux elfutils-libelf-devel openssl-devel parallel rdfind
     )
     log "Detected dnf — installing packages: ${PKGS[*]}"
     ${SUDO} dnf install -y "${PKGS[@]}"
@@ -1315,6 +1322,58 @@ step_fastfetch() {
 }
 
 # =============================================================================
+#  STEP 22c — Install linux-firmware (latest)
+# =============================================================================
+step_linux_firmware() {
+  if [[ "${INSTALL_FIRMWARE}" != "1" ]]; then
+    info "INSTALL_FIRMWARE=0 — skipping linux-firmware installation."
+    return 0
+  fi
+
+  step "STEP 22c — Installing linux-firmware ${VER_LINUX_FIRMWARE} (${FIRMWARE_COMPRESS})"
+  is_done "linux-firmware" && { info "Already done — skipping."; return 0; }
+
+  local SRC="${SOURCES_DIR}/linux-firmware-${VER_LINUX_FIRMWARE}"
+  local FW_DEST="${SYSROOT}/System/Library/Kernel/Firmware"
+  local BLD="${BUILD_DIR}/linux-firmware"
+  [[ -d "${SRC}" ]] || die "linux-firmware source not found: ${SRC}"
+
+  mkdir -p "${FW_DEST}" "${BLD}"
+  local COMP_ARGS=()
+  case "${FIRMWARE_COMPRESS}" in
+    none|"") ;;
+    xz)   COMP_ARGS+=(--xz) ;;
+    zstd) COMP_ARGS+=(--zstd) ;;
+    *)    die "Invalid FIRMWARE_COMPRESS='${FIRMWARE_COMPRESS}' (expected: none, xz, or zstd)" ;;
+  esac
+
+  log "Copying firmware blobs into ${FW_DEST} (${JOBS} jobs, compress=${FIRMWARE_COMPRESS})..."
+  (
+    cd "${SRC}"
+    ./copy-firmware.sh -j"${JOBS}" ${COMP_ARGS[@]+"${COMP_ARGS[@]}"} "${FW_DEST}" >"${BLD}/install.log" 2>&1
+    if command -v rdfind &>/dev/null; then
+      log "Deduplicating firmware blobs via rdfind..."
+      ./dedup-firmware.sh "${FW_DEST}" >"${BLD}/dedup.log" 2>&1
+    fi
+  )
+
+  # Expose /lib/firmware -> /System/Library/Kernel/Firmware without duplicating files
+  if [[ -d "${SYSROOT}/System/Library/Arch/Standard" ]]; then
+    ln -sfn ../../Kernel/Firmware "${SYSROOT}/System/Library/Arch/Standard/firmware"
+  else
+    mkdir -p "${SYSROOT}/lib"
+    ln -sfn ../System/Library/Kernel/Firmware "${SYSROOT}/lib/firmware"
+  fi
+
+  local fw_count
+  fw_count="$(find "${FW_DEST}" -type f | wc -l)"
+  (( fw_count > 0 )) || die "No firmware files installed under ${FW_DEST}"
+
+  log "linux-firmware ${VER_LINUX_FIRMWARE} installed ✓ (${fw_count} files, $(du -sh "${FW_DEST}" | cut -f1))"
+  mark_done "linux-firmware"
+}
+
+# =============================================================================
 #  STEP 23 — Finalize sysroot layout, runtime libs, strip & PID-1 /init
 # =============================================================================
 step_finalize_layout() {
@@ -1465,11 +1524,14 @@ EOF
     log "Stripping debug symbols from sysroot & toolchain (set KEEP_DEBUG=1 to keep)..."
     local tstrip="${TOOLCHAIN_DIR}/bin/${TARGET}-strip"
     if [[ -x "${tstrip}" ]]; then
-      find "${SYSROOT}" -type f -perm -0111 ! -name '*.so*' ! -name '*.o' ! -name '*.a' ! -name 'vmlinuz*' -print0 \
+      find "${SYSROOT}" -path "${SYSROOT}/System/Library/Kernel/Firmware" -prune -o \
+        -type f -perm -0111 ! -name '*.so*' ! -name '*.o' ! -name '*.a' ! -name 'vmlinuz*' -print0 \
         | xargs -0 -r -P "${JOBS}" "${tstrip}" --strip-unneeded 2>/dev/null || true
-      find "${SYSROOT}" -type f -name '*.so*' ! -name 'ld-*.so*' -print0 \
+      find "${SYSROOT}" -path "${SYSROOT}/System/Library/Kernel/Firmware" -prune -o \
+        -type f -name '*.so*' ! -name 'ld-*.so*' -print0 \
         | xargs -0 -r -P "${JOBS}" "${tstrip}" --strip-debug 2>/dev/null || true
-      find "${SYSROOT}" -type f -name '*.a' -print0 \
+      find "${SYSROOT}" -path "${SYSROOT}/System/Library/Kernel/Firmware" -prune -o \
+        -type f -name '*.a' -print0 \
         | xargs -0 -r -P "${JOBS}" "${tstrip}" --strip-debug 2>/dev/null || true
     fi
     if command -v strip &>/dev/null; then
@@ -1601,7 +1663,11 @@ step_build_iso() {
       --enable FRAMEBUFFER_CONSOLE \
       --enable EXT4_FS \
       --enable VFAT_FS \
-      --enable OVERLAY_FS
+      --enable OVERLAY_FS \
+      --enable FW_LOADER \
+      --enable FW_LOADER_COMPRESS \
+      --enable FW_LOADER_COMPRESS_XZ \
+      --enable FW_LOADER_COMPRESS_ZSTD
     make -C "${KSRC}" O="${KBLD}" ARCH="${KERNEL_BUILD_ARCH}" CROSS_COMPILE="${TARGET}-" olddefconfig >"${KBLD}/olddefconfig.log" 2>&1
     make -C "${KSRC}" O="${KBLD}" ARCH="${KERNEL_BUILD_ARCH}" CROSS_COMPILE="${TARGET}-" -j"${JOBS}" bzImage >"${KBLD}/build.log" 2>&1
     KERNEL_IMG="${KBLD}/arch/x86/boot/bzImage"
@@ -1675,6 +1741,7 @@ main() {
   run_step "14-bash"            step_bash
   run_step "15-22-userland"     step_userland_parallel
   run_step "22b-fastfetch"      step_fastfetch
+  run_step "22c-linux-firmware" step_linux_firmware
   run_step "23-finalize-layout" step_finalize_layout
   run_step "24-artifacts"       step_create_artifacts
   run_step "25-build-iso"       step_build_iso

@@ -46,6 +46,23 @@ on:
         options:
           - "0"
           - "1"
+      install_firmware:
+        description: "Include linux-firmware 20261124 (1=yes, 0=skip)"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "0"
+      firmware_compress:
+        description: "linux-firmware compression (none=universal, zstd/xz=requires kernel FW_LOADER_COMPRESS)"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - "none"
+          - "zstd"
+          - "xz"
 
 jobs:
   build-iso:
@@ -77,7 +94,7 @@ jobs:
             xz-utils zstd lzip rsync git ccache \
             patch help2man autoconf automake libtool diffutils file \
             cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-efi-ia32-bin grub-common \
-            ncurses-bin util-linux libelf-dev libssl-dev qemu-system-x86
+            ncurses-bin util-linux libelf-dev libssl-dev parallel rdfind qemu-system-x86
 
       - name: Restore downloaded source tarballs cache
         id: cache-distfiles
@@ -112,6 +129,8 @@ jobs:
           GNU_MIRROR: ${{ inputs.gnu_mirror }}
           ENABLE_LTO: ${{ inputs.enable_lto }}
           BUILD_KERNEL: ${{ inputs.build_kernel }}
+          INSTALL_FIRMWARE: ${{ inputs.install_firmware }}
+          FIRMWARE_COMPRESS: ${{ inputs.firmware_compress }}
           BUILD_ISO: "1"
           ISO_NAME: ${{ inputs.iso_name }}
           ISO_OUT_DIR: ${{ github.workspace }}/iso-out
@@ -129,6 +148,10 @@ jobs:
           test -n "${ISO_FILE}"
           ls -lh "${ISO_FILE}"
           xorriso -indev "${ISO_FILE}" -report_el_torito plain
+          if [[ "${{ inputs.install_firmware }}" == "1" ]]; then
+            xorriso -indev "${ISO_FILE}" -ls /System/Library/Kernel/Firmware | head -n 20
+            xorriso -indev "${ISO_FILE}" -lsl /System/Library/Arch/Standard/firmware
+          fi
 
           QEMU_BIN="qemu-system-x86_64"
           [[ "${{ inputs.arch }}" == "i686" ]] && QEMU_BIN="qemu-system-i386"
