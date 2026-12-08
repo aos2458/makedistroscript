@@ -83,11 +83,13 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h
 
-      - name: Syntax check all build scripts
+      - name: Syntax check all build scripts and compile-check mochi-desktop
         run: |
           bash -n buildrootfs.sh
           bash -n buildrootfs_mochilinux.sh
           bash -n buildrootfs_mochilinux_updated.sh
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -Idesktop -o /tmp/mochi-desktop-check desktop/mochi-desktop.c -lm
+          rm -f /tmp/mochi-desktop-check
 
       - name: Install build, ISO, and QEMU smoke-test dependencies
         run: |
@@ -161,18 +163,78 @@ jobs:
 
           QEMU_BIN="qemu-system-x86_64"
           [[ "${{ inputs.arch }}" == "i686" ]] && QEMU_BIN="qemu-system-i386"
-          echo "=== ${QEMU_BIN} headless serial boot smoke test (30s) ==="
-          set +e
-          timeout 30s "${QEMU_BIN}" \
-            -m 512M \
+          echo "=== ${QEMU_BIN} headless framebuffer + serial boot smoke test ==="
+          rm -f /tmp/qemu-mon.sock /tmp/desktop.ppm
+          "${QEMU_BIN}" \
+            -m 1024M \
+            -smp 2 \
             -cdrom "${ISO_FILE}" \
             -boot d \
-            -nographic \
+            -vga std \
+            -display none \
             -no-reboot \
-            -serial stdio \
-            -monitor none \
-            > "${{ github.workspace }}/iso-out/qemu-boot.log" 2>&1
-          set -e
+            -serial "file:${{ github.workspace }}/iso-out/qemu-boot.log" \
+            -monitor unix:/tmp/qemu-mon.sock,server,nowait &
+          QPID=$!
+
+          # Wait up to 35s for MOCHI_DESKTOP_READY (or boot completion)
+          for _ in $(seq 1 35); do
+            if grep -q "MOCHI_DESKTOP_READY" "${{ github.workspace }}/iso-out/qemu-boot.log" 2>/dev/null; then
+              sleep 3
+              break
+            fi
+            sleep 1
+          done
+
+          # Capture framebuffer screenshot via QEMU monitor and convert PPM -> PNG
+          python3 - << 'PYEOF'
+          import socket, time, struct, zlib, pathlib
+          sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          try:
+              sock.connect("/tmp/qemu-mon.sock")
+              sock.settimeout(2.0)
+              try: sock.recv(4096)
+              except Exception: pass
+              sock.sendall(b"screendump /tmp/desktop.ppm\n")
+              time.sleep(1.5)
+              sock.sendall(b"quit\n")
+              time.sleep(0.5)
+          except Exception as e:
+              print("monitor err:", e)
+          finally:
+              sock.close()
+
+          ppm_path = pathlib.Path("/tmp/desktop.ppm")
+          if ppm_path.exists():
+              raw = ppm_path.read_bytes()
+              # Parse P6 header
+              idx = 0
+              tokens = []
+              while len(tokens) < 4:
+                  while raw[idx] in b" \t\r\n": idx += 1
+                  if raw[idx] == ord("#"):
+                      while raw[idx] != ord("\n"): idx += 1
+                      continue
+                  start = idx
+                  while raw[idx] not in b" \t\r\n": idx += 1
+                  tokens.append(raw[start:idx].decode())
+              idx += 1
+              w, h = int(tokens[1]), int(tokens[2])
+              pixels = raw[idx:idx + w * h * 3]
+              # Encode RGB PNG (stdlib only)
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+              scanlines = b"".join(b"\x00" + pixels[y*w*3:(y+1)*w*3] for y in range(h))
+              ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(scanlines, 6)) + chunk(b"IEND", b"")
+              out_png = pathlib.Path("${{ github.workspace }}/iso-out/desktop-screenshot.png")
+              out_png.write_bytes(png)
+              print(f"Captured framebuffer screenshot: {out_png} ({w}x{h}, {len(png)} bytes)")
+          PYEOF
+
+          kill "${QPID}" 2>/dev/null || true
+          wait "${QPID}" 2>/dev/null || true
+
           tail -n 60 "${{ github.workspace }}/iso-out/qemu-boot.log" || true
           if grep -q "Kernel panic" "${{ github.workspace }}/iso-out/qemu-boot.log"; then
             echo "ERROR: Kernel panic detected during QEMU ISO boot smoke test!" >&2
@@ -187,7 +249,11 @@ jobs:
             echo "ERROR: fastfetch live output ('OS:' / 'CPU:') not seen in QEMU boot log!" >&2
             exit 1
           fi
-          echo "${QEMU_BIN} live boot + fastfetch smoke test PASSED ✓"
+          if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "MOCHI_DESKTOP_READY"; then
+            echo "ERROR: mochi-desktop did not report MOCHI_DESKTOP_READY on /dev/fb0!" >&2
+            exit 1
+          fi
+          echo "${QEMU_BIN} live boot + fastfetch + mochi-desktop framebuffer smoke test PASSED ✓"
 
       - name: Copy timing summary into artifact output
         if: always()
@@ -222,6 +288,18 @@ jobs:
           path: ${{ github.workspace }}/work/cache/ccache
           key: ccache-${{ inputs.script }}-${{ inputs.arch }}-${{ github.run_id }}
 
+      - name: Upload desktop screenshot artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mochi-desktop-screenshot-${{ inputs.arch }}
+          path: |
+            ${{ github.workspace }}/iso-out/desktop-screenshot.png
+            ${{ github.workspace }}/iso-out/timings.log
+            ${{ github.workspace }}/iso-out/qemu-boot.log
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Upload ISO artifact
         uses: actions/upload-artifact@v4
         with:
@@ -230,4 +308,5 @@ jobs:
             ${{ github.workspace }}/iso-out/*.iso
             ${{ github.workspace }}/iso-out/timings.log
             ${{ github.workspace }}/iso-out/qemu-boot.log
+            ${{ github.workspace }}/iso-out/desktop-screenshot.png
           retention-days: 14

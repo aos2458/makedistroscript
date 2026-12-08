@@ -22,6 +22,7 @@ step() { echo -e "\n${BOLD}${CYAN}═══════════════�
          echo -e "${BOLD}${CYAN}══════════════════════════════════════════${RESET}"; }
 
 # ─── Target & Defaults ───────────────────────────────────────────────────────
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "${PWD}")"
 export TARGET="${TARGET:-$(uname -m)-mochilinux-linux-gnu}"
 TARGET_ARCH="${TARGET%%-*}"
 KERNEL_HDR_ARCH="${TARGET_ARCH}"
@@ -56,6 +57,7 @@ ENABLE_LTO="${ENABLE_LTO:-0}"
 KEEP_DEBUG="${KEEP_DEBUG:-0}"
 BUILD_KERNEL="${BUILD_KERNEL:-0}"
 BUILD_ISO="${BUILD_ISO:-1}"
+BUILD_DESKTOP="${BUILD_DESKTOP:-1}"
 INSTALL_FIRMWARE="${INSTALL_FIRMWARE:-1}"
 FIRMWARE_COMPRESS="${FIRMWARE_COMPRESS:-none}"
 SKIP_DEPS="${SKIP_DEPS:-0}"
@@ -1374,6 +1376,50 @@ step_linux_firmware() {
 }
 
 # =============================================================================
+#  STEP 22d — Build MochiOS Native Framebuffer Desktop (mochi-desktop)
+# =============================================================================
+step_mochi_desktop() {
+  if [[ "${BUILD_DESKTOP}" != "1" ]]; then
+    info "BUILD_DESKTOP=0 — skipping mochi-desktop build."
+    return 0
+  fi
+
+  step "STEP 22d — Building MochiOS Native Framebuffer Desktop (mochi-desktop)"
+  is_done "mochi-desktop" && { info "Already done — skipping."; return 0; }
+
+  local DESKTOP_SRC=""
+  for cand in "${SCRIPT_DIR}/desktop" "${PWD}/desktop"; do
+    if [[ -f "${cand}/mochi-desktop.c" && -f "${cand}/font8x16.h" ]]; then
+      DESKTOP_SRC="${cand}"
+      break
+    fi
+  done
+
+  if [[ -z "${DESKTOP_SRC}" ]]; then
+    DESKTOP_SRC="${SOURCES_DIR}/mochi-desktop"
+    mkdir -p "${DESKTOP_SRC}"
+    local BASE_URL="${MOCHI_DESKTOP_RAW_BASE:-https://raw.githubusercontent.com/aos2458/makedistroscript/main/desktop}"
+    log "Downloading mochi-desktop sources from ${BASE_URL}..."
+    wget -qO "${DESKTOP_SRC}/mochi-desktop.c" "${BASE_URL}/mochi-desktop.c"
+    wget -qO "${DESKTOP_SRC}/font8x16.h" "${BASE_URL}/font8x16.h"
+  fi
+
+  local BLD="${BUILD_DIR}/mochi-desktop"
+  mkdir -p "${BLD}" "${SYSROOT}/usr/bin"
+
+  log "Cross-compiling /usr/bin/mochi-desktop (${TARGET})..."
+  "${TARGET}-gcc" -std=gnu11 ${TARGET_CFLAGS} -Wall -Wextra \
+    -I"${DESKTOP_SRC}" \
+    -o "${SYSROOT}/usr/bin/mochi-desktop" \
+    "${DESKTOP_SRC}/mochi-desktop.c" -lm \
+    >"${BLD}/build.log" 2>&1
+  chmod 0755 "${SYSROOT}/usr/bin/mochi-desktop"
+
+  log "mochi-desktop complete ✓ ($(du -h "${SYSROOT}/usr/bin/mochi-desktop" | cut -f1))"
+  mark_done "mochi-desktop"
+}
+
+# =============================================================================
 #  STEP 23 — Finalize sysroot layout, runtime libs, strip & PID-1 /init
 # =============================================================================
 step_finalize_layout() {
@@ -1445,6 +1491,16 @@ static void print_file(const char *path) {
     fclose(f);
 }
 
+static int has_cmdline_flag(const char *flag) {
+    FILE *f = fopen("/proc/cmdline", "r");
+    if (!f) return 0;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return strstr(buf, flag) != NULL;
+}
+
 int main(void) {
     safe_mkdir("/dev", 0755);
     safe_mkdir("/proc", 0555);
@@ -1487,6 +1543,19 @@ int main(void) {
         } else if (ff > 0) {
             int st = 0;
             waitpid(ff, &st, 0);
+        }
+    }
+
+    if (!has_cmdline_flag("mochi.nogui=1") &&
+        access("/dev/fb0", R_OK | W_OK) == 0 &&
+        access("/usr/bin/mochi-desktop", X_OK) == 0) {
+        pid_t gui = fork();
+        if (gui == 0) {
+            setsid();
+            char *gargv[] = { "/usr/bin/mochi-desktop", NULL };
+            execv(gargv[0], gargv);
+            perror("execv /usr/bin/mochi-desktop");
+            _exit(127);
         }
     }
 
@@ -1684,17 +1753,21 @@ step_build_iso() {
     ln -sfn /boot/vmlinuz "${ISO_STAGING}/System/Library/Kernel/vmlinuz"
   fi
 
-  # 3. Write GRUB boot configuration (direct iso9660 root on /dev/sr0, dual VGA + serial console)
+  # 3. Write GRUB boot configuration (enables 1280x720x32 VBE/GOP framebuffer for mochi-desktop)
   cat > "${ISO_STAGING}/boot/grub/grub.cfg" << EOF
+insmod all_video
+insmod gfxterm
+set gfxmode=1280x720x32,1024x768x32,auto
+set gfxpayload=keep
 set timeout=3
 set default=0
 
-menuentry "${ISO_LABEL} Live (VGA + Serial)" {
-    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init console=tty0 console=ttyS0,115200
+menuentry "${ISO_LABEL} Desktop (Graphical)" {
+    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init video=1280x720-32 console=tty0 console=ttyS0,115200
 }
 
-menuentry "${ISO_LABEL} Live (VGA Only)" {
-    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init console=tty0
+menuentry "${ISO_LABEL} Shell Only (Text / Serial)" {
+    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init mochi.nogui=1 console=tty0 console=ttyS0,115200
 }
 EOF
 
@@ -1742,6 +1815,7 @@ main() {
   run_step "15-22-userland"     step_userland_parallel
   run_step "22b-fastfetch"      step_fastfetch
   run_step "22c-linux-firmware" step_linux_firmware
+  run_step "22d-mochi-desktop"  step_mochi_desktop
   run_step "23-finalize-layout" step_finalize_layout
   run_step "24-artifacts"       step_create_artifacts
   run_step "25-build-iso"       step_build_iso
