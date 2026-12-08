@@ -47,13 +47,18 @@ on:
           - "0"
           - "1"
       install_firmware:
-        description: "Include linux-firmware 20261124 (1=yes, 0=skip)"
+        description: "Include linux-firmware (1=yes, 0=skip)"
         required: false
         default: "1"
         type: choice
         options:
           - "1"
           - "0"
+      firmware_version:
+        description: "linux-firmware release tag (YYYYMMDD)"
+        required: false
+        default: "20261019"
+        type: string
       firmware_compress:
         description: "linux-firmware compression (none=universal, zstd/xz=requires kernel FW_LOADER_COMPRESS)"
         required: false
@@ -130,6 +135,7 @@ jobs:
           ENABLE_LTO: ${{ inputs.enable_lto }}
           BUILD_KERNEL: ${{ inputs.build_kernel }}
           INSTALL_FIRMWARE: ${{ inputs.install_firmware }}
+          VER_LINUX_FIRMWARE: ${{ inputs.firmware_version }}
           FIRMWARE_COMPRESS: ${{ inputs.firmware_compress }}
           BUILD_ISO: "1"
           ISO_NAME: ${{ inputs.iso_name }}

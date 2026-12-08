@@ -158,7 +158,7 @@ VER_DIFFUTILS="3.12"
 VER_FINDUTILS="4.10.0"
 VER_GREP="3.12"
 VER_FASTFETCH="2.72.0"
-VER_LINUX_FIRMWARE="20261124"
+VER_LINUX_FIRMWARE="${VER_LINUX_FIRMWARE:-20261019}"
 
 # ─── Rootfs Template & Source Mirrors ────────────────────────────────────────
 ROOTFS_TEMPLATE_URL="${ROOTFS_TEMPLATE_URL:-https://cdn.mochilinux.org/mcrootfs.tar.xz}"
