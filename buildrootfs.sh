@@ -968,34 +968,27 @@ step_build_iso() {
     make -C "${KSRC}" O="${KBLD}" ARCH="$(uname -m | sed 's/x86_64/x86/')" -j"${JOBS}" bzImage >"${KBLD}/build.log" 2>&1
     KERNEL_IMG="${KBLD}/arch/x86/boot/bzImage"
   fi
-  cp -v "${KERNEL_IMG}" "${ISO_STAGING}/boot/vmlinuz"
-
-  local GZIP_BIN="gzip"
-  command -v pigz &>/dev/null && GZIP_BIN="pigz"
-  (
-    cd "${SYSROOT}"
-    find . -mindepth 1 ! -path './System/Library/Kernel/vmlinuz' \
-      | LC_ALL=C sort \
-      | cpio -o -H newc --owner=0:0 --quiet \
-      | "${GZIP_BIN}" -6 > "${ISO_STAGING}/boot/initrd.img"
-  )
+  cp -a "${SYSROOT}/." "${ISO_STAGING}/"
+  mkdir -p "${ISO_STAGING}/boot/grub" "${ISO_STAGING}/dev" "${ISO_STAGING}/proc" "${ISO_STAGING}/sys" "${ISO_STAGING}/run"
+  cp -fv "${KERNEL_IMG}" "${ISO_STAGING}/boot/vmlinuz"
+  if [[ -f "${ISO_STAGING}/System/Library/Kernel/vmlinuz" ]]; then
+    ln -sfn /boot/vmlinuz "${ISO_STAGING}/System/Library/Kernel/vmlinuz"
+  fi
 
   cat > "${ISO_STAGING}/boot/grub/grub.cfg" << EOF
 set timeout=3
 set default=0
 
 menuentry "${DISTRO_NAME} Live (VGA + Serial)" {
-    linux /boot/vmlinuz console=tty0 console=ttyS0,115200 rdinit=/init
-    initrd /boot/initrd.img
+    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init console=tty0 console=ttyS0,115200
 }
 
 menuentry "${DISTRO_NAME} Live (VGA Only)" {
-    linux /boot/vmlinuz console=tty0 rdinit=/init
-    initrd /boot/initrd.img
+    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init console=tty0
 }
 EOF
 
-  "${GRUB_MKRESCUE}" -o "${ISO_ARTIFACT}" "${ISO_STAGING}" -- -volid "${ISO_VOLUME_ID}" \
+  "${GRUB_MKRESCUE}" -o "${ISO_ARTIFACT}" "${ISO_STAGING}" -- -volid "${ISO_VOLUME_ID}" -R \
     >"${BUILD_DIR}/iso-build.log" 2>&1
 
   [[ -s "${ISO_ARTIFACT}" ]] || die "ISO generation failed: ${ISO_ARTIFACT}"

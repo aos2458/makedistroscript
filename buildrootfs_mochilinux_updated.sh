@@ -1442,39 +1442,33 @@ step_build_iso() {
   else
     log "Using prebuilt kernel from rootfs template: ${KERNEL_IMG}"
   fi
-  cp -v "${KERNEL_IMG}" "${ISO_STAGING}/boot/vmlinuz"
 
-  # 2. Pack sysroot into gzip-compressed initramfs (boots in RAM on any kernel with zero module deps)
-  local GZIP_BIN="gzip"
-  command -v pigz &>/dev/null && GZIP_BIN="pigz"
-  log "Creating initramfs (${GZIP_BIN})..."
-  (
-    cd "${SYSROOT}"
-    find . -mindepth 1 ! -path './System/Library/Kernel/vmlinuz' \
-      | LC_ALL=C sort \
-      | cpio -o -H newc --owner=0:0 --quiet \
-      | "${GZIP_BIN}" -6 > "${ISO_STAGING}/boot/initrd.img"
-  )
+  # 2. Populate ISO root directly with sysroot (preserves Rock Ridge symlinks & works even when kernel has CONFIG_BLK_DEV_INITRD disabled)
+  log "Copying sysroot into ISO staging tree..."
+  cp -a "${SYSROOT}/." "${ISO_STAGING}/"
+  mkdir -p "${ISO_STAGING}/boot/grub" "${ISO_STAGING}/dev" "${ISO_STAGING}/proc" "${ISO_STAGING}/sys" "${ISO_STAGING}/run"
+  cp -fv "${KERNEL_IMG}" "${ISO_STAGING}/boot/vmlinuz"
+  if [[ -f "${ISO_STAGING}/System/Library/Kernel/vmlinuz" ]]; then
+    ln -sfn /boot/vmlinuz "${ISO_STAGING}/System/Library/Kernel/vmlinuz"
+  fi
 
-  # 3. Write GRUB boot configuration (dual VGA + serial console)
+  # 3. Write GRUB boot configuration (direct iso9660 root on /dev/sr0, dual VGA + serial console)
   cat > "${ISO_STAGING}/boot/grub/grub.cfg" << EOF
 set timeout=3
 set default=0
 
 menuentry "${DISTRO_NAME} Live (VGA + Serial)" {
-    linux /boot/vmlinuz console=tty0 console=ttyS0,115200 rdinit=/init
-    initrd /boot/initrd.img
+    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init console=tty0 console=ttyS0,115200
 }
 
 menuentry "${DISTRO_NAME} Live (VGA Only)" {
-    linux /boot/vmlinuz console=tty0 rdinit=/init
-    initrd /boot/initrd.img
+    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init console=tty0
 }
 EOF
 
-  # 4. Generate hybrid BIOS + UEFI ISO
+  # 4. Generate hybrid BIOS + UEFI ISO with Rock Ridge permissions & symlinks
   log "Generating ISO via ${GRUB_MKRESCUE} -> ${ISO_ARTIFACT}"
-  "${GRUB_MKRESCUE}" -o "${ISO_ARTIFACT}" "${ISO_STAGING}" -- -volid "${ISO_VOLUME_ID}" \
+  "${GRUB_MKRESCUE}" -o "${ISO_ARTIFACT}" "${ISO_STAGING}" -- -volid "${ISO_VOLUME_ID}" -R \
     >"${BUILD_DIR}/iso-build.log" 2>&1
 
   [[ -s "${ISO_ARTIFACT}" ]] || die "ISO generation produced an empty or missing file: ${ISO_ARTIFACT}"

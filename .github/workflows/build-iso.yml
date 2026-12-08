@@ -124,6 +124,15 @@ jobs:
             > "${{ github.workspace }}/iso-out/qemu-boot.log" 2>&1
           set -e
           tail -n 60 "${{ github.workspace }}/iso-out/qemu-boot.log" || true
+          if grep -q "Kernel panic" "${{ github.workspace }}/iso-out/qemu-boot.log"; then
+            echo "ERROR: Kernel panic detected during QEMU ISO boot smoke test!" >&2
+            exit 1
+          fi
+          if ! grep -q "Live Environment Ready" "${{ github.workspace }}/iso-out/qemu-boot.log"; then
+            echo "ERROR: /init banner ('Live Environment Ready') not seen in QEMU boot log!" >&2
+            exit 1
+          fi
+          echo "QEMU live boot smoke test PASSED ✓"
 
       - name: Copy timing summary into artifact output
         if: always()
