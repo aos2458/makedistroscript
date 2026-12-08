@@ -23,6 +23,20 @@ step() { echo -e "\n${BOLD}${CYAN}═══════════════�
 
 # ─── Target & Defaults ───────────────────────────────────────────────────────
 export TARGET="${TARGET:-$(uname -m)-mochilinux-linux-gnu}"
+TARGET_ARCH="${TARGET%%-*}"
+KERNEL_HDR_ARCH="${TARGET_ARCH}"
+case "${TARGET_ARCH}" in
+  x86_64|i386|i486|i586|i686) KERNEL_HDR_ARCH="x86" ;;
+esac
+KERNEL_BUILD_ARCH="${TARGET_ARCH}"
+case "${TARGET_ARCH}" in
+  i386|i486|i586|i686) KERNEL_BUILD_ARCH="i386" ;;
+esac
+GCC_ARCH_FLAGS=()
+case "${TARGET_ARCH}" in
+  i686) GCC_ARCH_FLAGS+=(--with-arch=i686) ;;
+  i586) GCC_ARCH_FLAGS+=(--with-arch=i586) ;;
+esac
 DISTRO_NAME="${DISTRO_NAME:-MochiLinux}"
 DISTRO_SLUG="${DISTRO_SLUG:-mochilinux}"
 ISO_VOLUME_ID="${ISO_VOLUME_ID:-MOCHILINUX}"
@@ -283,7 +297,7 @@ step_install_deps() {
       libmpc-dev libmpfr-dev libgmp-dev libisl-dev
       xz-utils zstd lzip rsync git ccache
       patch help2man autoconf automake libtool diffutils file
-      cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-common
+      cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-efi-ia32-bin grub-common
       ncurses-bin util-linux libelf-dev libssl-dev
     )
     log "Detected apt-get — updating package lists..."
@@ -503,7 +517,7 @@ step_linux_headers() {
   log "Installing kernel headers to ${SYSROOT}/usr..."
   make -j"${JOBS}" mrproper
   make -j"${JOBS}" headers_install \
-    ARCH="$(uname -m | sed 's/x86_64/x86/')" \
+    ARCH="${KERNEL_HDR_ARCH}" \
     INSTALL_HDR_PATH="${SYSROOT}/usr"
 
   find "${SYSROOT}/usr/include" \( -name '.*' -o -name 'Makefile' \) -delete 2>/dev/null || true
@@ -588,6 +602,7 @@ step_gcc_stage1() {
     --build="$(uname -m)-linux-gnu" \
     --host="$(uname -m)-linux-gnu" \
     --target="${TARGET}" \
+    ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} \
     --with-sysroot="${SYSROOT}" \
     --with-newlib \
     --without-headers \
@@ -781,6 +796,7 @@ step_gcc_stage2() {
       --build="$(uname -m)-linux-gnu" \
       --host="$(uname -m)-linux-gnu" \
       --target="${TARGET}" \
+      ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} \
       --with-sysroot="${SYSROOT}" \
       --enable-languages=c,c++ \
       --enable-checking=release \
@@ -1227,9 +1243,12 @@ step_finalize_layout() {
   mkdir -p "${SYSROOT}/lib64" "${SYSROOT}/usr/bin" "${SYSROOT}/usr/lib" \
            "${SYSROOT}/dev" "${SYSROOT}/proc" "${SYSROOT}/sys" "${SYSROOT}/run"
 
-  # Ensure both /lib and /lib64 expose ld-linux-x86-64.so.2
+  # Ensure dynamic linker is reachable and clear stale x86_64 ld.so.cache on non-x86_64 builds
   if [[ -f "${SYSROOT}/lib/ld-linux-x86-64.so.2" && ! -e "${SYSROOT}/lib64/ld-linux-x86-64.so.2" ]]; then
     cp -a "${SYSROOT}/lib/ld-linux-x86-64.so.2" "${SYSROOT}/lib64/ld-linux-x86-64.so.2"
+  fi
+  if [[ "${TARGET_ARCH}" != "x86_64" ]]; then
+    rm -f "${SYSROOT}/etc/ld.so.cache" "${SYSROOT}/System/Library/Configurations/ld.so.cache"
   fi
 
   # Install target GCC runtime shared libraries (libgcc_s, libstdc++) into sysroot
@@ -1429,15 +1448,62 @@ step_build_iso() {
   rm -rf "${ISO_STAGING}"
   mkdir -p "${ISO_STAGING}/boot/grub"
 
-  # 1. Obtain kernel (use prebuilt kernel from mcrootfs.tar.xz unless BUILD_KERNEL=1 or missing)
+  # 1. Obtain kernel:
+  #    - For x86_64: reuse prebuilt vmlinuz from mcrootfs.tar.xz unless BUILD_KERNEL=1 or missing
+  #    - For 32-bit x86 (i386/i586/i686) or other non-x86_64 arches: compile a matching native kernel
   local KERNEL_IMG="${SYSROOT}/System/Library/Kernel/vmlinuz"
-  if [[ "${BUILD_KERNEL}" == "1" ]] || [[ ! -f "${KERNEL_IMG}" ]]; then
-    log "Compiling Linux ${VER_LINUX} kernel (defconfig, ${JOBS} jobs)..."
+  local NEED_KERNEL_BUILD="${BUILD_KERNEL}"
+  if [[ "${TARGET_ARCH}" != "x86_64" ]] || [[ ! -f "${KERNEL_IMG}" ]]; then
+    NEED_KERNEL_BUILD="1"
+  fi
+  if [[ "${NEED_KERNEL_BUILD}" == "1" ]]; then
+    log "Compiling Linux ${VER_LINUX} kernel for ARCH=${KERNEL_BUILD_ARCH} (${JOBS} jobs)..."
     local KSRC="${SOURCES_DIR}/linux-${VER_LINUX}"
     local KBLD="${BUILD_DIR}/linux-kernel"
     mkdir -p "${KBLD}"
-    make -C "${KSRC}" O="${KBLD}" ARCH="$(uname -m | sed 's/x86_64/x86/')" defconfig >"${KBLD}/defconfig.log" 2>&1
-    make -C "${KSRC}" O="${KBLD}" ARCH="$(uname -m | sed 's/x86_64/x86/')" -j"${JOBS}" bzImage >"${KBLD}/build.log" 2>&1
+    local DEFCONFIG="defconfig"
+    [[ "${KERNEL_BUILD_ARCH}" == "i386" ]] && DEFCONFIG="i386_defconfig"
+    make -C "${KSRC}" O="${KBLD}" ARCH="${KERNEL_BUILD_ARCH}" CROSS_COMPILE="${TARGET}-" "${DEFCONFIG}" >"${KBLD}/defconfig.log" 2>&1
+    "${KSRC}/scripts/config" --file "${KBLD}/.config" \
+      --disable MODULES \
+      --disable DEBUG_INFO \
+      --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+      --disable DEBUG_INFO_BTF \
+      --enable BINFMT_ELF \
+      --enable DEVTMPFS \
+      --enable DEVTMPFS_MOUNT \
+      --enable TMPFS \
+      --enable PROC_FS \
+      --enable SYSFS \
+      --enable ISO9660_FS \
+      --enable JOLIET \
+      --enable ZISOFS \
+      --enable SCSI \
+      --enable BLK_DEV_SD \
+      --enable BLK_DEV_SR \
+      --enable BLK_DEV_LOOP \
+      --enable ATA \
+      --enable ATA_SFF \
+      --enable ATA_BMDMA \
+      --enable ATA_PIIX \
+      --enable SATA_AHCI \
+      --enable VIRTIO \
+      --enable VIRTIO_PCI \
+      --enable VIRTIO_BLK \
+      --enable SCSI_VIRTIO \
+      --enable SERIAL_8250 \
+      --enable SERIAL_8250_CONSOLE \
+      --enable TTY \
+      --enable VT \
+      --enable VT_CONSOLE \
+      --enable FB \
+      --enable FB_VESA \
+      --enable FRAMEBUFFER_CONSOLE \
+      --enable EXT4_FS \
+      --enable VFAT_FS \
+      --enable OVERLAY_FS
+    make -C "${KSRC}" O="${KBLD}" ARCH="${KERNEL_BUILD_ARCH}" CROSS_COMPILE="${TARGET}-" olddefconfig >"${KBLD}/olddefconfig.log" 2>&1
+    make -C "${KSRC}" O="${KBLD}" ARCH="${KERNEL_BUILD_ARCH}" CROSS_COMPILE="${TARGET}-" -j"${JOBS}" bzImage >"${KBLD}/build.log" 2>&1
     KERNEL_IMG="${KBLD}/arch/x86/boot/bzImage"
   else
     log "Using prebuilt kernel from rootfs template: ${KERNEL_IMG}"

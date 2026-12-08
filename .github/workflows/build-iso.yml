@@ -12,6 +12,14 @@ on:
           - buildrootfs_mochilinux_updated.sh
           - buildrootfs_mochilinux.sh
           - buildrootfs.sh
+      arch:
+        description: "Target CPU architecture (x86_64 = 64-bit, i686 = 32-bit x86)"
+        required: true
+        default: "x86_64"
+        type: choice
+        options:
+          - x86_64
+          - i686
       gnu_mirror:
         description: "Primary GNU mirror URL"
         required: false
@@ -26,7 +34,7 @@ on:
           - "0"
           - "1"
       build_kernel:
-        description: "Rebuild Linux kernel from source (0=use mcrootfs vmlinuz, 1=compile)"
+        description: "Rebuild Linux kernel from source (0=auto, 1=always compile)"
         required: false
         default: "0"
         type: choice
@@ -63,7 +71,7 @@ jobs:
             libmpc-dev libmpfr-dev libgmp-dev libisl-dev \
             xz-utils zstd lzip rsync git ccache \
             patch help2man autoconf automake libtool diffutils file \
-            cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-common \
+            cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-efi-ia32-bin grub-common \
             ncurses-bin util-linux libelf-dev libssl-dev qemu-system-x86
 
       - name: Restore downloaded source tarballs cache
@@ -84,8 +92,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/work/cache/ccache
-          key: ccache-${{ inputs.script }}-${{ github.run_id }}
+          key: ccache-${{ inputs.script }}-${{ inputs.arch }}-${{ github.run_id }}
           restore-keys: |
+            ccache-${{ inputs.script }}-${{ inputs.arch }}-
             ccache-${{ inputs.script }}-
             ccache-
 
@@ -102,6 +111,10 @@ jobs:
           ISO_OUT_DIR: ${{ github.workspace }}/iso-out
         run: |
           mkdir -p "${ISO_OUT_DIR}"
+          VENDOR="mochilinux"
+          [[ "${{ inputs.script }}" == "buildrootfs.sh" ]] && VENDOR="mochios"
+          export TARGET="${{ inputs.arch }}-${VENDOR}-linux-gnu"
+          echo "Building TARGET=${TARGET}"
           bash "${{ inputs.script }}"
 
       - name: Verify ISO boot catalog and QEMU headless boot smoke test
@@ -111,9 +124,11 @@ jobs:
           ls -lh "${ISO_FILE}"
           xorriso -indev "${ISO_FILE}" -report_el_torito plain
 
-          echo "=== QEMU headless serial boot smoke test (25s) ==="
+          QEMU_BIN="qemu-system-x86_64"
+          [[ "${{ inputs.arch }}" == "i686" ]] && QEMU_BIN="qemu-system-i386"
+          echo "=== ${QEMU_BIN} headless serial boot smoke test (30s) ==="
           set +e
-          timeout 25s qemu-system-x86_64 \
+          timeout 30s "${QEMU_BIN}" \
             -m 512M \
             -cdrom "${ISO_FILE}" \
             -boot d \
@@ -132,7 +147,7 @@ jobs:
             echo "ERROR: /init banner ('Live Environment Ready') not seen in QEMU boot log!" >&2
             exit 1
           fi
-          echo "QEMU live boot smoke test PASSED ✓"
+          echo "${QEMU_BIN} live boot smoke test PASSED ✓"
 
       - name: Copy timing summary into artifact output
         if: always()
@@ -144,7 +159,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-failure-logs
+          name: build-failure-logs-${{ inputs.arch }}
           path: |
             ${{ github.workspace }}/work/build/**/*.log
             ${{ github.workspace }}/iso-out/
@@ -165,12 +180,12 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/work/cache/ccache
-          key: ccache-${{ inputs.script }}-${{ github.run_id }}
+          key: ccache-${{ inputs.script }}-${{ inputs.arch }}-${{ github.run_id }}
 
       - name: Upload ISO artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mochilinux-iso
+          name: mochilinux-iso-${{ inputs.arch }}
           path: |
             ${{ github.workspace }}/iso-out/*.iso
             ${{ github.workspace }}/iso-out/timings.log

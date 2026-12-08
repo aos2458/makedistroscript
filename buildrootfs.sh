@@ -23,6 +23,20 @@ step() { echo -e "\n${BOLD}${CYAN}═══════════════�
 
 # ─── Target & Defaults ───────────────────────────────────────────────────────
 export TARGET="${TARGET:-$(uname -m)-mochios-linux-gnu}"
+TARGET_ARCH="${TARGET%%-*}"
+KERNEL_HDR_ARCH="${TARGET_ARCH}"
+case "${TARGET_ARCH}" in
+  x86_64|i386|i486|i586|i686) KERNEL_HDR_ARCH="x86" ;;
+esac
+KERNEL_BUILD_ARCH="${TARGET_ARCH}"
+case "${TARGET_ARCH}" in
+  i386|i486|i586|i686) KERNEL_BUILD_ARCH="i386" ;;
+esac
+GCC_ARCH_FLAGS=()
+case "${TARGET_ARCH}" in
+  i686) GCC_ARCH_FLAGS+=(--with-arch=i686) ;;
+  i586) GCC_ARCH_FLAGS+=(--with-arch=i586) ;;
+esac
 DISTRO_NAME="${DISTRO_NAME:-MochiOS}"
 DISTRO_SLUG="${DISTRO_SLUG:-mochios}"
 ISO_VOLUME_ID="${ISO_VOLUME_ID:-MOCHIOS}"
@@ -454,7 +468,7 @@ step_linux_headers() {
   cd "${SRC}"
   make -j"${JOBS}" mrproper
   make -j"${JOBS}" headers_install \
-    ARCH="$(uname -m | sed 's/x86_64/x86/')" \
+    ARCH="${KERNEL_HDR_ARCH}" \
     INSTALL_HDR_PATH="${SYSROOT}/usr"
 
   find "${SYSROOT}/usr/include" \( -name '.*' -o -name 'Makefile' \) -delete 2>/dev/null || true
@@ -503,6 +517,7 @@ step_gcc_stage1() {
   "${SRC}/configure" \
     --prefix="${TOOLCHAIN_DIR}" \
     --build="$(uname -m)-linux-gnu" --host="$(uname -m)-linux-gnu" --target="${TARGET}" \
+    ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} \
     --with-sysroot="${SYSROOT}" --with-newlib --without-headers \
     --enable-languages=c --enable-checking=release \
     --disable-shared --disable-threads --disable-libatomic --disable-libgomp \
@@ -603,6 +618,7 @@ step_gcc_stage2() {
     "${SRC}/configure" \
       --prefix="${TOOLCHAIN_DIR}" \
       --build="$(uname -m)-linux-gnu" --host="$(uname -m)-linux-gnu" --target="${TARGET}" \
+      ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} \
       --with-sysroot="${SYSROOT}" --with-native-system-header-dir=/usr/include \
       --enable-languages=c,c++ --enable-checking=release --enable-shared \
       --enable-threads=posix --enable-__cxa_atexit --enable-clocale=gnu \
@@ -811,6 +827,9 @@ step_finalize_layout() {
   if [[ -f "${SYSROOT}/lib/ld-linux-x86-64.so.2" && ! -e "${SYSROOT}/lib64/ld-linux-x86-64.so.2" ]]; then
     cp -a "${SYSROOT}/lib/ld-linux-x86-64.so.2" "${SYSROOT}/lib64/ld-linux-x86-64.so.2"
   fi
+  if [[ "${TARGET_ARCH}" != "x86_64" ]]; then
+    rm -f "${SYSROOT}/etc/ld.so.cache" "${SYSROOT}/System/Library/Configurations/ld.so.cache"
+  fi
 
   for libdir in "${TOOLCHAIN_DIR}/${TARGET}/lib64" "${TOOLCHAIN_DIR}/${TARGET}/lib"; do
     if [[ -d "${libdir}" ]]; then
@@ -961,11 +980,26 @@ step_build_iso() {
   mkdir -p "${ISO_STAGING}/boot/grub"
 
   local KERNEL_IMG="${SYSROOT}/System/Library/Kernel/vmlinuz"
-  if [[ "${BUILD_KERNEL}" == "1" ]] || [[ ! -f "${KERNEL_IMG}" ]]; then
+  local NEED_KERNEL_BUILD="${BUILD_KERNEL}"
+  if [[ "${TARGET_ARCH}" != "x86_64" ]] || [[ ! -f "${KERNEL_IMG}" ]]; then
+    NEED_KERNEL_BUILD="1"
+  fi
+  if [[ "${NEED_KERNEL_BUILD}" == "1" ]]; then
     local KSRC="${SOURCES_DIR}/linux-${VER_LINUX}" KBLD="${BUILD_DIR}/linux-kernel"
     mkdir -p "${KBLD}"
-    make -C "${KSRC}" O="${KBLD}" ARCH="$(uname -m | sed 's/x86_64/x86/')" defconfig >"${KBLD}/defconfig.log" 2>&1
-    make -C "${KSRC}" O="${KBLD}" ARCH="$(uname -m | sed 's/x86_64/x86/')" -j"${JOBS}" bzImage >"${KBLD}/build.log" 2>&1
+    local DEFCONFIG="defconfig"
+    [[ "${KERNEL_BUILD_ARCH}" == "i386" ]] && DEFCONFIG="i386_defconfig"
+    make -C "${KSRC}" O="${KBLD}" ARCH="${KERNEL_BUILD_ARCH}" CROSS_COMPILE="${TARGET}-" "${DEFCONFIG}" >"${KBLD}/defconfig.log" 2>&1
+    "${KSRC}/scripts/config" --file "${KBLD}/.config" \
+      --disable MODULES --disable DEBUG_INFO --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT --disable DEBUG_INFO_BTF \
+      --enable BINFMT_ELF --enable DEVTMPFS --enable DEVTMPFS_MOUNT --enable TMPFS --enable PROC_FS --enable SYSFS \
+      --enable ISO9660_FS --enable JOLIET --enable ZISOFS --enable SCSI --enable BLK_DEV_SD --enable BLK_DEV_SR --enable BLK_DEV_LOOP \
+      --enable ATA --enable ATA_SFF --enable ATA_BMDMA --enable ATA_PIIX --enable SATA_AHCI \
+      --enable VIRTIO --enable VIRTIO_PCI --enable VIRTIO_BLK --enable SCSI_VIRTIO \
+      --enable SERIAL_8250 --enable SERIAL_8250_CONSOLE --enable TTY --enable VT --enable VT_CONSOLE \
+      --enable FB --enable FB_VESA --enable FRAMEBUFFER_CONSOLE --enable EXT4_FS --enable VFAT_FS --enable OVERLAY_FS
+    make -C "${KSRC}" O="${KBLD}" ARCH="${KERNEL_BUILD_ARCH}" CROSS_COMPILE="${TARGET}-" olddefconfig >"${KBLD}/olddefconfig.log" 2>&1
+    make -C "${KSRC}" O="${KBLD}" ARCH="${KERNEL_BUILD_ARCH}" CROSS_COMPILE="${TARGET}-" -j"${JOBS}" bzImage >"${KBLD}/build.log" 2>&1
     KERNEL_IMG="${KBLD}/arch/x86/boot/bzImage"
   fi
   cp -a "${SYSROOT}/." "${ISO_STAGING}/"
