@@ -809,12 +809,16 @@ step_gcc_stage2() {
   fi
 
   log "Building GCC Stage 2 core targets (${JOBS} jobs)..."
-  make -j"${JOBS}" all-gcc all-target-libgcc all-target-libstdc++-v3 >"${BLD}/build.log" 2>&1
+  make -j"${JOBS}" all-gcc all-target-libgcc all-target-libatomic all-target-libstdc++-v3 >"${BLD}/build.log" 2>&1
 
   log "Installing GCC Stage 2..."
-  make install-gcc install-target-libgcc install-target-libstdc++-v3 >"${BLD}/install.log" 2>&1
+  make install-gcc install-target-libgcc install-target-libatomic install-target-libstdc++-v3 >"${BLD}/install.log" 2>&1
 
   ln -sfv "${TARGET}-gcc" "${TOOLCHAIN_DIR}/bin/${TARGET}-cc" 2>/dev/null || true
+
+  log "Verifying ${TARGET}-gcc can compile and link a target executable..."
+  printf 'int main(void){return 0;}\n' | "${TARGET}-gcc" -x c - -o "${BLD}/smoke-test"
+  rm -f "${BLD}/smoke-test"
 
   log "GCC Stage 2 complete ✓"
   mark_done "gcc-stage2"
@@ -1232,6 +1236,7 @@ step_finalize_layout() {
   for libdir in "${TOOLCHAIN_DIR}/${TARGET}/lib64" "${TOOLCHAIN_DIR}/${TARGET}/lib"; do
     if [[ -d "${libdir}" ]]; then
       cp -a "${libdir}"/libgcc_s.so* "${SYSROOT}/usr/lib/" 2>/dev/null || true
+      cp -a "${libdir}"/libatomic.so* "${SYSROOT}/usr/lib/" 2>/dev/null || true
       cp -a "${libdir}"/libstdc++.so* "${SYSROOT}/usr/lib/" 2>/dev/null || true
     fi
   done
