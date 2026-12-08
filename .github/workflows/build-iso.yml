@@ -1,0 +1,150 @@
+name: Build MochiLinux Bootable ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "Build script to run"
+        required: true
+        default: "buildrootfs_mochilinux_updated.sh"
+        type: choice
+        options:
+          - buildrootfs_mochilinux_updated.sh
+          - buildrootfs_mochilinux.sh
+          - buildrootfs.sh
+      gnu_mirror:
+        description: "Primary GNU mirror URL"
+        required: false
+        default: "https://ftpmirror.gnu.org/gnu"
+        type: string
+      enable_lto:
+        description: "Enable LTO in GCC Stage 2 (0=faster, 1=enable)"
+        required: false
+        default: "0"
+        type: choice
+        options:
+          - "0"
+          - "1"
+      build_kernel:
+        description: "Rebuild Linux kernel from source (0=use mcrootfs vmlinuz, 1=compile)"
+        required: false
+        default: "0"
+        type: choice
+        options:
+          - "0"
+          - "1"
+
+jobs:
+  build-iso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Syntax check all build scripts
+        run: |
+          bash -n buildrootfs.sh
+          bash -n buildrootfs_mochilinux.sh
+          bash -n buildrootfs_mochilinux_updated.sh
+
+      - name: Install build, ISO, and QEMU smoke-test dependencies
+        run: |
+          sudo apt-get update -y
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends \
+            build-essential gcc g++ make cmake aria2 wget texinfo \
+            python3 bison flex gawk bc \
+            libmpc-dev libmpfr-dev libgmp-dev libisl-dev \
+            xz-utils zstd lzip rsync git ccache \
+            patch help2man autoconf automake libtool diffutils file \
+            cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-common \
+            ncurses-bin util-linux libelf-dev libssl-dev qemu-system-x86
+
+      - name: Cache downloaded source tarballs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/work/cache/distfiles
+            ${{ github.workspace }}/work/downloads
+            ${{ github.workspace }}/work/download
+          key: distfiles-${{ inputs.script }}-${{ hashFiles(inputs.script) }}
+          restore-keys: |
+            distfiles-${{ inputs.script }}-
+            distfiles-
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/work/cache/ccache
+          key: ccache-${{ inputs.script }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ inputs.script }}-
+            ccache-
+
+      - name: Run build script and generate ISO
+        env:
+          PROJECT_DIR: ${{ github.workspace }}/work
+          NONINTERACTIVE: "1"
+          SKIP_DEPS: "1"
+          SKIP_TOOLCHAIN_TARBALL: "1"
+          GNU_MIRROR: ${{ inputs.gnu_mirror }}
+          ENABLE_LTO: ${{ inputs.enable_lto }}
+          BUILD_KERNEL: ${{ inputs.build_kernel }}
+          BUILD_ISO: "1"
+          ISO_OUT_DIR: ${{ github.workspace }}/iso-out
+        run: |
+          mkdir -p "${ISO_OUT_DIR}"
+          bash "${{ inputs.script }}"
+
+      - name: Verify ISO boot catalog and QEMU headless boot smoke test
+        run: |
+          ISO_FILE="$(find "${{ github.workspace }}/iso-out" -maxdepth 1 -name '*.iso' | head -n 1)"
+          test -n "${ISO_FILE}"
+          ls -lh "${ISO_FILE}"
+          xorriso -indev "${ISO_FILE}" -report_el_torito plain
+
+          echo "=== QEMU headless serial boot smoke test (25s) ==="
+          set +e
+          timeout 25s qemu-system-x86_64 \
+            -m 512M \
+            -cdrom "${ISO_FILE}" \
+            -boot d \
+            -nographic \
+            -no-reboot \
+            -serial stdio \
+            -monitor none \
+            > "${{ github.workspace }}/iso-out/qemu-boot.log" 2>&1
+          set -e
+          tail -n 60 "${{ github.workspace }}/iso-out/qemu-boot.log" || true
+
+      - name: Copy timing summary into artifact output
+        if: always()
+        run: |
+          find "${{ github.workspace }}/work/.stamps" -name 'timings.log' -exec cp {} "${{ github.workspace }}/iso-out/timings.log" \; || true
+          cat "${{ github.workspace }}/iso-out/timings.log" 2>/dev/null || true
+
+      - name: Upload failure logs (if failed)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-logs
+          path: |
+            ${{ github.workspace }}/work/build/**/*.log
+            ${{ github.workspace }}/iso-out/
+          retention-days: 3
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mochilinux-iso
+          path: |
+            ${{ github.workspace }}/iso-out/*.iso
+            ${{ github.workspace }}/iso-out/timings.log
+            ${{ github.workspace }}/iso-out/qemu-boot.log
+          retention-days: 14

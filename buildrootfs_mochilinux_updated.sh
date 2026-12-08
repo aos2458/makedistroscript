@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  MochiLinux Cross-Compilation Toolchain Builder
+#  MochiLinux Cross-Compilation Toolchain & Bootable Live ISO Builder
 #  Builds: Linux 7.1.3, glibc 2.43, GCC 16.1.0, Binutils 2.46.1, Bash 5.3,
 #          Coreutils 9.11, Readline 8.3, Ncurses 6.6, Inetutils 2.7,
 #          sed 4.9, gawk 5.4.0, m4 1.4.21, diffutils 3.12, findutils 4.10.0, grep 3.12
+#          + PID-1 /init + Bootable Hybrid BIOS/UEFI Live ISO
 # =============================================================================
 set -euo pipefail
-trap 'echo -e "\n${RED:-}[✗]${RESET:-} Build failed at line ${LINENO}. Check the latest stage log under ${BUILD_DIR:-<build-dir-not-set>}." >&2' ERR
+trap 'rc=$?; echo -e "\n${RED:-}[✗]${RESET:-} Build failed at line ${LINENO} (exit ${rc})." >&2; if [[ -n "${BUILD_DIR:-}" && -d "${BUILD_DIR}" ]]; then latest_log="$(find "${BUILD_DIR}" -type f -name "*.log" -printf "%T@ %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)"; if [[ -n "${latest_log:-}" && -f "${latest_log}" ]]; then echo "=== Tail of ${latest_log} ===" >&2; tail -n 60 "${latest_log}" >&2; fi; fi' ERR
 
 # ─── Colors ──────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
@@ -20,25 +21,85 @@ step() { echo -e "\n${BOLD}${CYAN}═══════════════�
          echo -e "${BOLD}${CYAN}  $*${RESET}"; \
          echo -e "${BOLD}${CYAN}══════════════════════════════════════════${RESET}"; }
 
-# ─── Directory Layout ─────────────────────────────────────────────────────────
-# PROJECT_DIR is set interactively — see prompt_project_dir() called in main()
+# ─── Target & Defaults ───────────────────────────────────────────────────────
 export TARGET="${TARGET:-$(uname -m)-mochilinux-linux-gnu}"
+DISTRO_NAME="${DISTRO_NAME:-MochiLinux}"
+DISTRO_SLUG="${DISTRO_SLUG:-mochilinux}"
+ISO_VOLUME_ID="${ISO_VOLUME_ID:-MOCHILINUX}"
 
+# Build tuning flags (override via environment variables)
+HOST_CFLAGS="${HOST_CFLAGS:--O2 -pipe}"
+HOST_CXXFLAGS="${HOST_CXXFLAGS:--O2 -pipe}"
+TARGET_CFLAGS="${TARGET_CFLAGS:--O2 -pipe}"
+TARGET_CXXFLAGS="${TARGET_CXXFLAGS:--O2 -pipe}"
+USE_CCACHE="${USE_CCACHE:-1}"
+ENABLE_LTO="${ENABLE_LTO:-0}"
+KEEP_DEBUG="${KEEP_DEBUG:-0}"
+BUILD_KERNEL="${BUILD_KERNEL:-0}"
+BUILD_ISO="${BUILD_ISO:-1}"
+SKIP_DEPS="${SKIP_DEPS:-0}"
+SKIP_TOOLCHAIN_TARBALL="${SKIP_TOOLCHAIN_TARBALL:-0}"
+CLEAN_STAGE2="${CLEAN_STAGE2:-0}"
+FORCE_GCC_PREREQS="${FORCE_GCC_PREREQS:-0}"
+USERLAND_PARALLEL="${USERLAND_PARALLEL:-4}"
+ISO_OUT_DIR="${ISO_OUT_DIR:-}"
+
+# ─── RAM-aware Parallel Jobs ─────────────────────────────────────────────────
+compute_safe_jobs() {
+  local cpus
+  cpus="$(nproc 2>/dev/null || echo 2)"
+  if [[ -n "${JOBS:-}" ]]; then
+    echo "${JOBS}"
+    return
+  fi
+  if [[ -r /proc/meminfo ]]; then
+    local mem_kb mem_mb ram_jobs
+    mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+    mem_mb=$(( mem_kb / 1024 ))
+    # GCC C++ jobs without -g need ~1.5-1.8 GB peak RAM; cap jobs to prevent swap thrashing
+    ram_jobs=$(( mem_mb / 1800 ))
+    (( ram_jobs < 1 )) && ram_jobs=1
+    if (( ram_jobs < cpus )); then
+      echo "${ram_jobs}"
+      return
+    fi
+  fi
+  echo "${cpus}"
+}
+
+JOBS="$(compute_safe_jobs)"
+
+# ─── Directory Layout ────────────────────────────────────────────────────────
 setup_dirs() {
   DOWNLOAD_DIR="${PROJECT_DIR}/cache/distfiles"
+  CCACHE_DIR="${PROJECT_DIR}/cache/ccache"
   SOURCES_DIR="${PROJECT_DIR}/sources"
   BUILD_DIR="${PROJECT_DIR}/build/${TARGET}"
   ARTIFACTS_DIR="${PROJECT_DIR}/artifacts"
   export SYSROOT="${ARTIFACTS_DIR}/rootfs"
-  TOOLCHAIN_DIR="${ARTIFACTS_DIR}/toolchain"   # cross tools live here (not installed to host or rootfs)
+  TOOLCHAIN_DIR="${ARTIFACTS_DIR}/toolchain"
   STAMPS_DIR="${PROJECT_DIR}/.stamps/${TARGET}"
+  TIMINGS_FILE="${STAMPS_DIR}/timings.log"
 }
 
 prompt_project_dir() {
+  if [[ -n "${PROJECT_DIR:-}" ]]; then
+    PROJECT_DIR="${PROJECT_DIR/#\~/$HOME}"
+    export PROJECT_DIR
+    info "Project folder (from env): ${PROJECT_DIR}"
+    return 0
+  fi
+
+  if [[ "${NONINTERACTIVE:-0}" == "1" ]] || [[ ! -t 0 && ! -e /dev/tty ]]; then
+    export PROJECT_DIR="${HOME}/${DISTRO_NAME}"
+    info "Non-interactive mode — project folder set to: ${PROJECT_DIR}"
+    return 0
+  fi
+
   echo -e "\n${BOLD}${CYAN}══════════════════════════════════════════${RESET}"
   echo -e "${BOLD}${CYAN}  Set Project Folder To?${RESET}"
   echo -e "${BOLD}${CYAN}══════════════════════════════════════════${RESET}"
-  echo -e "  ${BOLD}1)${RESET} ${HOME}/MochiLinux  ${CYAN}(default)${RESET}"
+  echo -e "  ${BOLD}1)${RESET} ${HOME}/${DISTRO_NAME}  ${CYAN}(default)${RESET}"
   echo -e "  ${BOLD}2)${RESET} ${PWD}"
   echo -e "  ${BOLD}3)${RESET} Custom path"
   echo ""
@@ -50,16 +111,16 @@ prompt_project_dir() {
     3)
       read -rp "$(echo -e "${CYAN}?${RESET} Enter custom path: ")" _custom </dev/tty
       _custom="${_custom/#\~/$HOME}"
-      export PROJECT_DIR="${_custom:-${HOME}/MochiLinux}"
+      export PROJECT_DIR="${_custom:-${HOME}/${DISTRO_NAME}}"
       ;;
     *)
-      export PROJECT_DIR="${HOME}/MochiLinux"
+      export PROJECT_DIR="${HOME}/${DISTRO_NAME}"
       ;;
   esac
   info "Project folder set to: ${PROJECT_DIR}"
 }
 
-# ─── Versions ─────────────────────────────────────────────────────────────────
+# ─── Versions ────────────────────────────────────────────────────────────────
 VER_LINUX="7.1.3"
 VER_GLIBC="2.43"
 VER_GCC="16.1.0"
@@ -76,21 +137,15 @@ VER_DIFFUTILS="3.12"
 VER_FINDUTILS="4.10.0"
 VER_GREP="3.12"
 
-# ─── Parallel jobs ────────────────────────────────────────────────────────────
-JOBS="$(nproc)"
+# ─── Rootfs Template & Source Mirrors ────────────────────────────────────────
+ROOTFS_TEMPLATE_URL="${ROOTFS_TEMPLATE_URL:-https://cdn.mochilinux.org/mcrootfs.tar.xz}"
 
-# ─── Rootfs Template ─────────────────────────────────────────────────────────
-ROOTFS_TEMPLATE_URL="https://cdn.mochilinux.org/mcrootfs.tar.xz"
-
-# ─── Source Mirrors / URLs ────────────────────────────────────────────────────
-# Cyberbits is the default GNU mirror because it is usually faster from Thailand.
-# Override at runtime if needed:
-#   GNU_MIRROR=https://ftpmirror.gnu.org ./buildrootfs_mochilinux.sh
 GNU_MIRROR="${GNU_MIRROR:-https://mirror.cyberbits.asia/gnu}"
 KERNEL_MIRROR="${KERNEL_MIRROR:-https://cdn.kernel.org/pub/linux/kernel}"
 
 GNU_FALLBACK_MIRRORS=(
-  "https://ftpmirror.gnu.org"
+  "https://ftpmirror.gnu.org/gnu"
+  "https://mirrors.kernel.org/gnu"
   "https://ftp.jaist.ac.jp/pub/GNU"
   "https://mirrors.ustc.edu.cn/gnu"
   "https://mirrors.tuna.tsinghua.edu.cn/gnu"
@@ -114,10 +169,44 @@ declare -A URLS=(
   ["grep-${VER_GREP}.tar.xz"]="${GNU_MIRROR}/grep/grep-${VER_GREP}.tar.xz"
 )
 
-# ─── Helper: check command ────────────────────────────────────────────────────
+# ─── Helpers ─────────────────────────────────────────────────────────────────
 need_cmd()  { command -v "$1" &>/dev/null || die "Required command not found: $1 — run step 2 (install deps) first."; }
 is_done()   { [[ -f "${STAMPS_DIR}/$1.done" ]]; }
 mark_done() { mkdir -p "${STAMPS_DIR}"; touch "${STAMPS_DIR}/$1.done"; }
+
+setup_host_compilers() {
+  HOST_CC="gcc"
+  HOST_CXX="g++"
+  if [[ "${USE_CCACHE}" == "1" ]] && command -v ccache &>/dev/null; then
+    mkdir -p "${CCACHE_DIR}"
+    export CCACHE_DIR
+    export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-4G}"
+    export CCACHE_COMPILERCHECK="content"
+    HOST_CC="ccache gcc"
+    HOST_CXX="ccache g++"
+  fi
+}
+
+run_step() {
+  local label="$1"
+  shift
+  local t0="${SECONDS}"
+  "$@"
+  local elapsed=$(( SECONDS - t0 ))
+  mkdir -p "${STAMPS_DIR}"
+  printf '%-26s %6ds\n' "${label}" "${elapsed}" >> "${TIMINGS_FILE}"
+}
+
+print_timings() {
+  if [[ -f "${TIMINGS_FILE}" ]]; then
+    step "Build Timing Summary"
+    cat "${TIMINGS_FILE}"
+  fi
+}
+
+has_host_gcc_math_libs() {
+  printf '#include <gmp.h>\n#include <mpfr.h>\n#include <mpc.h>\n' | gcc -E - >/dev/null 2>&1
+}
 
 # =============================================================================
 #  STEP 0 — Print banner & environment
@@ -130,16 +219,19 @@ banner() {
  | |\/| |/ _ \ / __| '_ \| / __| | | | \___ \
  | |  | | (_) | (__| | | | \__ \ | |_| |___) |
  |_|  |_|\___/ \___|_| |_|_|___/  \___/|____/
-  Toolchain Builder
+  Toolchain & Live ISO Builder (Optimized)
 EOF
   echo -e "${RESET}"
-  info "TARGET   : ${TARGET}"
-  info "PROJECT  : ${PROJECT_DIR}"
-  info "SYSROOT  : ${SYSROOT}"
-  info "TOOLS    : ${TOOLCHAIN_DIR}"
-  info "JOBS     : ${JOBS}"
-  info "GNU      : ${GNU_MIRROR}"
-  info "KERNEL   : ${KERNEL_MIRROR}"
+  info "TARGET     : ${TARGET}"
+  info "PROJECT    : ${PROJECT_DIR}"
+  info "SYSROOT    : ${SYSROOT}"
+  info "TOOLS      : ${TOOLCHAIN_DIR}"
+  info "JOBS       : ${JOBS} (nproc=$(nproc 2>/dev/null || echo '?'))"
+  info "CFLAGS     : host='${HOST_CFLAGS}' target='${TARGET_CFLAGS}'"
+  info "CCACHE     : ${USE_CCACHE} (${HOST_CC})"
+  info "ENABLE_LTO : ${ENABLE_LTO} | BUILD_ISO: ${BUILD_ISO} | BUILD_KERNEL: ${BUILD_KERNEL}"
+  info "GNU        : ${GNU_MIRROR}"
+  info "KERNEL     : ${KERNEL_MIRROR}"
   echo ""
 }
 
@@ -148,16 +240,10 @@ EOF
 # =============================================================================
 step_init_workspace() {
   step "STEP 1 — Initializing Project Workspace"
-  
-  if [[ ! -d "${PROJECT_DIR}" ]]; then
-    log "Creating root project directory at: ${PROJECT_DIR}"
-    mkdir -p "${PROJECT_DIR}"
-  else
-    info "Project directory already exists at: ${PROJECT_DIR}"
-  fi
-  
-  # Ensure we are operating from within the project directory just in case
+  mkdir -p "${PROJECT_DIR}" "${STAMPS_DIR}"
+  : > "${TIMINGS_FILE}"
   cd "${PROJECT_DIR}"
+  log "Workspace ready at: ${PROJECT_DIR}"
 }
 
 # =============================================================================
@@ -165,64 +251,77 @@ step_init_workspace() {
 # =============================================================================
 step_install_deps() {
   step "STEP 2 — Installing host build dependencies"
-  is_done "install-deps" && { info "Already done — skipping."; return 0; }
+  if [[ "${SKIP_DEPS}" == "1" ]]; then
+    info "SKIP_DEPS=1 — skipping host package installation."
+    setup_host_compilers
+    return 0
+  fi
+  is_done "install-deps" && { info "Already done — skipping."; setup_host_compilers; return 0; }
+
+  local SUDO=""
+  if [[ "${EUID}" -ne 0 ]] && command -v sudo &>/dev/null; then
+    SUDO="sudo"
+  fi
 
   if command -v pacman &>/dev/null; then
     local PKGS=(
       base-devel gcc make cmake aria2 wget texinfo python python-pip
-      bison flex gawk bc libmpc mpfr gmp xz zstd lzip rsync git
-      patch help2man autoconf automake libtool diffutils file
+      bison flex gawk bc libmpc mpfr gmp isl xz zstd lzip rsync git
+      patch help2man autoconf automake libtool diffutils file ccache
+      cpio pigz xorriso mtools grub ncurses util-linux libelf openssl
     )
     log "Detected pacman — updating database..."
-    sudo pacman -Sy --noconfirm
+    ${SUDO} pacman -Sy --noconfirm
     log "Installing packages: ${PKGS[*]}"
-    sudo pacman -S --noconfirm "${PKGS[@]}"
+    ${SUDO} pacman -S --noconfirm --needed "${PKGS[@]}"
     log "pacman install complete ✓"
 
-  elif command -v apt &>/dev/null; then
+  elif command -v apt-get &>/dev/null; then
     local PKGS=(
       build-essential gcc g++ make cmake aria2 wget texinfo
       python3 python3-pip bison flex gawk bc
-      libmpc-dev libmpfr-dev libgmp-dev
-      xz-utils zstd lzip rsync git
+      libmpc-dev libmpfr-dev libgmp-dev libisl-dev
+      xz-utils zstd lzip rsync git ccache
       patch help2man autoconf automake libtool diffutils file
+      cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-common
+      ncurses-bin util-linux libelf-dev libssl-dev
     )
-    log "Detected apt — updating package lists..."
-    sudo apt update -y
+    log "Detected apt-get — updating package lists..."
+    ${SUDO} apt-get update -y
     log "Installing packages: ${PKGS[*]}"
-    sudo apt install -y "${PKGS[@]}"
-    log "apt install complete ✓"
+    DEBIAN_FRONTEND=noninteractive ${SUDO} apt-get install -y --no-install-recommends "${PKGS[@]}"
+    log "apt-get install complete ✓"
 
   elif command -v dnf &>/dev/null; then
     local PKGS=(
       gcc gcc-c++ make cmake aria2 wget texinfo
       python3 python3-pip bison flex gawk bc
-      libmpc-devel mpfr-devel gmp-devel
-      xz zstd lzip rsync git
+      libmpc-devel mpfr-devel gmp-devel isl-devel
+      xz zstd lzip rsync git ccache
       patch help2man autoconf automake libtool diffutils file
+      cpio pigz xorriso mtools grub2-tools-minimal grub2-pc-modules grub2-efi-x64-modules
+      ncurses util-linux elfutils-libelf-devel openssl-devel
     )
     log "Detected dnf — installing packages: ${PKGS[*]}"
-    sudo dnf install -y "${PKGS[@]}"
+    ${SUDO} dnf install -y "${PKGS[@]}"
     log "dnf install complete ✓"
 
   else
-    warn "No supported package manager found (pacman / apt / dnf)."
-    warn "Please install the following manually:"
-    warn "  gcc make cmake aria2 wget texinfo python3 bison flex gawk bc"
-    warn "  libmpc libmpfr libgmp xz zstd lzip rsync git patch autoconf automake libtool"
+    warn "No supported package manager found (pacman / apt-get / dnf)."
   fi
+
+  setup_host_compilers
   mark_done "install-deps"
 }
 
 # =============================================================================
-#  STEP 3 — Download Sources with aria2c (parallel)
+#  STEP 3 — Download Sources with aria2c (parallel + valid TAB fallback URIs)
 # =============================================================================
 step_download() {
   step "STEP 3 — Downloading sources to ${DOWNLOAD_DIR}"
   is_done "download" && { info "Already done — skipping."; return 0; }
 
   need_cmd aria2c
-
   mkdir -p "${DOWNLOAD_DIR}"
 
   local INPUT_FILE="${DOWNLOAD_DIR}/aria2_input.txt"
@@ -237,20 +336,17 @@ step_download() {
       continue
     fi
 
-    echo "${URL}" >> "${INPUT_FILE}"
-
-    # Add GNU fallback mirrors for aria2c. aria2 will try these mirrors for the
-    # same output file, which makes repeated curl/pipe rebuilds much less cursed.
+    # aria2c requires fallback URIs for the same file to be TAB-separated on ONE line
+    local LINE="${URL}"
     if [[ "${URL}" == "${GNU_MIRROR}/"* ]]; then
       local GNU_PATH="${URL#${GNU_MIRROR}/}"
       for MIRROR in "${GNU_FALLBACK_MIRRORS[@]}"; do
-        echo "  ${MIRROR}/${GNU_PATH}" >> "${INPUT_FILE}"
+        [[ "${MIRROR}" == "${GNU_MIRROR}" ]] && continue
+        LINE+=$'\t'"${MIRROR}/${GNU_PATH}"
       done
     fi
 
-    echo "  out=${TARBALL}" >> "${INPUT_FILE}"
-    echo "  dir=${DOWNLOAD_DIR}" >> "${INPUT_FILE}"
-    echo "" >> "${INPUT_FILE}"
+    printf '%s\n  out=%s\n  dir=%s\n\n' "${LINE}" "${TARBALL}" "${DOWNLOAD_DIR}" >> "${INPUT_FILE}"
   done
 
   if [[ ! -s "${INPUT_FILE}" ]]; then
@@ -259,18 +355,18 @@ step_download() {
     return 0
   fi
 
-  log "Starting aria2c parallel download..."
+  log "Starting aria2c parallel download (8 concurrent, 4 splits)..."
   aria2c \
     --input-file="${INPUT_FILE}" \
-    --max-concurrent-downloads=4 \
-    --split=2 \
-    --min-split-size=5M \
-    --max-connection-per-server=2 \
+    --max-concurrent-downloads=8 \
+    --split=4 \
+    --min-split-size=4M \
+    --max-connection-per-server=4 \
     --continue=true \
-    --retry-wait=5 \
-    --max-tries=10 \
-    --connect-timeout=30 \
-    --timeout=60 \
+    --retry-wait=3 \
+    --max-tries=5 \
+    --connect-timeout=15 \
+    --timeout=45 \
     --summary-interval=30 \
     --console-log-level=notice \
     --file-allocation=none
@@ -280,39 +376,67 @@ step_download() {
 }
 
 # =============================================================================
-#  STEP 4 — Extract Sources
+#  STEP 4 — Extract Sources (Parallel)
 # =============================================================================
+extract_one() {
+  local TARBALL="$1"
+  local ARCHIVE="${DOWNLOAD_DIR}/${TARBALL}"
+  local DIRNAME="${TARBALL%.tar.*}"
+  local DEST="${SOURCES_DIR}/${DIRNAME}"
+
+  [[ -f "${ARCHIVE}" ]] || die "Archive not found: ${ARCHIVE} — run download step first."
+  if [[ -d "${DEST}" ]]; then
+    log "Already extracted: ${DIRNAME}"
+    return 0
+  fi
+
+  log "Extracting ${TARBALL}..."
+  case "${TARBALL}" in
+    *.tar.xz)
+      if xz -T0 --version &>/dev/null; then
+        tar --use-compress-program="xz -T0 -d" -xf "${ARCHIVE}" -C "${SOURCES_DIR}"
+      else
+        tar -xJf "${ARCHIVE}" -C "${SOURCES_DIR}"
+      fi
+      ;;
+    *.tar.gz)
+      if command -v pigz &>/dev/null; then
+        tar --use-compress-program="pigz -d" -xf "${ARCHIVE}" -C "${SOURCES_DIR}"
+      else
+        tar -xzf "${ARCHIVE}" -C "${SOURCES_DIR}"
+      fi
+      ;;
+    *.tar.bz2) tar -xjf "${ARCHIVE}" -C "${SOURCES_DIR}" ;;
+    *.tar.lz)  tar --lzip -xf "${ARCHIVE}" -C "${SOURCES_DIR}" ;;
+    *.tar.zst) tar --zstd -xf "${ARCHIVE}" -C "${SOURCES_DIR}" ;;
+    *) die "Unknown archive format: ${TARBALL}" ;;
+  esac
+}
+
 step_extract() {
-  step "STEP 4 — Extracting sources to ${SOURCES_DIR}"
+  step "STEP 4 — Extracting sources in parallel to ${SOURCES_DIR}"
   is_done "extract" && { info "Already done — skipping."; return 0; }
 
   mkdir -p "${SOURCES_DIR}"
+  local max_workers=$(( JOBS < 6 ? JOBS : 6 ))
+  local pids=()
+  local running=0
 
   for TARBALL in "${!URLS[@]}"; do
-    local ARCHIVE="${DOWNLOAD_DIR}/${TARBALL}"
-
-    if [[ ! -f "${ARCHIVE}" ]]; then
-      die "Archive not found: ${ARCHIVE} — run download step first."
+    extract_one "${TARBALL}" &
+    pids+=("$!")
+    running=$(( running + 1 ))
+    if (( running >= max_workers )); then
+      wait -n
+      running=$(( running - 1 ))
     fi
-
-    local DIRNAME="${TARBALL%.tar.*}"
-    local DEST="${SOURCES_DIR}/${DIRNAME}"
-
-    if [[ -d "${DEST}" ]]; then
-      log "Already extracted: ${DIRNAME}"
-      continue
-    fi
-
-    log "Extracting ${TARBALL}..."
-    case "${TARBALL}" in
-      *.tar.xz)  tar -xJf "${ARCHIVE}" -C "${SOURCES_DIR}" ;;
-      *.tar.gz)  tar -xzf "${ARCHIVE}" -C "${SOURCES_DIR}" ;;
-      *.tar.bz2) tar -xjf "${ARCHIVE}" -C "${SOURCES_DIR}" ;;
-      *.tar.lz)  tar --lzip -xf "${ARCHIVE}" -C "${SOURCES_DIR}" ;;
-      *.tar.zst) tar --zstd -xf "${ARCHIVE}" -C "${SOURCES_DIR}" ;;
-      *) die "Unknown archive format: ${TARBALL}" ;;
-    esac
   done
+
+  local failed=0
+  for pid in "${pids[@]}"; do
+    wait "${pid}" || failed=1
+  done
+  (( failed == 0 )) || die "One or more archive extractions failed."
 
   log "All sources extracted ✓"
   mark_done "extract"
@@ -327,8 +451,6 @@ step_prepare_env() {
   is_done "prepare-env" && { info "Already done — skipping."; return 0; }
 
   mkdir -p "${BUILD_DIR}"/{binutils-stage1,gcc-stage1,glibc-headers,glibc,gcc-stage2,libgcc}
-
-  # Create cross-toolchain directories (host environment)
   mkdir -p "${TOOLCHAIN_DIR}/bin" "${ARTIFACTS_DIR}" "${SYSROOT}" "${BUILD_DIR}"
 
   log "Environment prepared ✓"
@@ -344,21 +466,23 @@ step_rootfs_template() {
   is_done "rootfs-template" && { info "Already done — skipping."; return 0; }
 
   local TARBALL="${DOWNLOAD_DIR}/mcrootfs.tar.xz"
-
   mkdir -p "${DOWNLOAD_DIR}"
 
   if [[ ! -f "${TARBALL}" ]]; then
     log "Downloading rootfs template..."
-    wget -c --show-progress -O "${TARBALL}" "${ROOTFS_TEMPLATE_URL}"
+    if command -v aria2c &>/dev/null; then
+      aria2c -x 4 -s 4 -d "${DOWNLOAD_DIR}" -o "mcrootfs.tar.xz" "${ROOTFS_TEMPLATE_URL}"
+    else
+      wget -c --show-progress -O "${TARBALL}" "${ROOTFS_TEMPLATE_URL}"
+    fi
   else
     log "Rootfs template already downloaded, skipping."
   fi
 
   log "Extracting rootfs template to ${SYSROOT}..."
   rm -rf "${SYSROOT}"
-  mkdir -p "${SYSROOT}"
-  mkdir -p "${SYSROOT}/dev" "${SYSROOT}/proc" "${SYSROOT}/sys"  "${SYSROOT}/run"
-  cd "$SYSROOT"; ln -s System/Library/VirtualFS/TempFS tmp; cd $PROJECT_DIR
+  mkdir -p "${SYSROOT}" "${SYSROOT}/dev" "${SYSROOT}/proc" "${SYSROOT}/sys" "${SYSROOT}/run"
+  (cd "${SYSROOT}" && ln -sfn System/Library/VirtualFS/TempFS tmp)
   tar -xJf "${TARBALL}" -C "${SYSROOT}"
 
   log "Rootfs template extracted ✓"
@@ -376,10 +500,9 @@ step_linux_headers() {
   [[ -d "${SRC}" ]] || die "Linux source not found: ${SRC}"
 
   cd "${SRC}"
-
   log "Installing kernel headers to ${SYSROOT}/usr..."
-  make mrproper
-  make headers_install \
+  make -j"${JOBS}" mrproper
+  make -j"${JOBS}" headers_install \
     ARCH="$(uname -m | sed 's/x86_64/x86/')" \
     INSTALL_HDR_PATH="${SYSROOT}/usr"
 
@@ -400,9 +523,14 @@ step_binutils_stage1() {
   local BLD="${BUILD_DIR}/binutils-stage1"
   [[ -d "${SRC}" ]] || die "Binutils source not found: ${SRC}"
 
+  mkdir -p "${BLD}"
   cd "${BLD}"
 
   log "Configuring Binutils..."
+  CC="${HOST_CC}" \
+  CXX="${HOST_CXX}" \
+  CFLAGS="${HOST_CFLAGS}" \
+  CXXFLAGS="${HOST_CXXFLAGS}" \
   "${SRC}/configure" \
     --prefix="${TOOLCHAIN_DIR}" \
     --target="${TARGET}" \
@@ -410,15 +538,18 @@ step_binutils_stage1() {
     --with-lib-path="${TOOLCHAIN_DIR}/lib" \
     --disable-nls \
     --disable-werror \
+    --disable-gdb \
+    --disable-gdbserver \
+    --disable-sim \
     --enable-64-bit-bfd \
     --enable-gprofng=no \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
   log "Building Binutils (${JOBS} jobs)..."
-  make -j"${JOBS}" 2>&1 | tee "${BLD}/build.log"
+  make -j"${JOBS}" >"${BLD}/build.log" 2>&1
 
   log "Installing Binutils..."
-  make install 2>&1 | tee "${BLD}/install.log"
+  make -j"${JOBS}" install >"${BLD}/install.log" 2>&1
 
   log "Binutils Stage 1 complete ✓"
   mark_done "binutils-stage1"
@@ -435,15 +566,23 @@ step_gcc_stage1() {
   local BLD="${BUILD_DIR}/gcc-stage1"
   [[ -d "${SRC}" ]] || die "GCC source not found: ${SRC}"
 
-  if [[ ! -d "${SRC}/gmp" ]]; then
-    log "Downloading GCC prerequisites (gmp, mpfr, mpc)..."
-    cd "${SRC}"
-    ./contrib/download_prerequisites
+  if [[ "${FORCE_GCC_PREREQS}" == "0" ]] && has_host_gcc_math_libs; then
+    info "Using host system GMP/MPFR/MPC libraries (skips download_prerequisites & duplicate builds)."
+  elif [[ ! -d "${SRC}/gmp" ]]; then
+    log "Host math headers missing — downloading GCC prerequisites (gmp, mpfr, mpc)..."
+    (cd "${SRC}" && ./contrib/download_prerequisites)
   fi
 
+  mkdir -p "${BLD}"
   cd "${BLD}"
 
   log "Configuring GCC Stage 1..."
+  CC="${HOST_CC}" \
+  CXX="${HOST_CXX}" \
+  CFLAGS="${HOST_CFLAGS}" \
+  CXXFLAGS="${HOST_CXXFLAGS}" \
+  CFLAGS_FOR_TARGET="${TARGET_CFLAGS}" \
+  CXXFLAGS_FOR_TARGET="${TARGET_CXXFLAGS}" \
   "${SRC}/configure" \
     --prefix="${TOOLCHAIN_DIR}" \
     --build="$(uname -m)-linux-gnu" \
@@ -453,26 +592,28 @@ step_gcc_stage1() {
     --with-newlib \
     --without-headers \
     --enable-languages=c \
+    --enable-checking=release \
     --disable-shared \
     --disable-threads \
     --disable-libatomic \
     --disable-libgomp \
+    --disable-libitm \
+    --disable-libsanitizer \
     --disable-libquadmath \
     --disable-libssp \
     --disable-libvtv \
     --disable-libstdcxx \
+    --disable-decimal-float \
     --disable-nls \
     --disable-multilib \
     --disable-bootstrap \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
   log "Building GCC Stage 1 compiler only (${JOBS} jobs)..."
-  make -j"${JOBS}" all-gcc \
-    2>&1 | tee "${BLD}/build.log"
+  make -j"${JOBS}" all-gcc >"${BLD}/build.log" 2>&1
 
   log "Installing GCC Stage 1 compiler only..."
-  make install-gcc \
-    2>&1 | tee "${BLD}/install.log"
+  make install-gcc >"${BLD}/install.log" 2>&1
 
   log "GCC Stage 1 complete ✓"
   mark_done "gcc-stage1"
@@ -489,9 +630,11 @@ step_glibc_headers() {
   local BLD="${BUILD_DIR}/glibc-headers"
   [[ -d "${SRC}" ]] || die "glibc source not found: ${SRC}"
 
+  mkdir -p "${BLD}"
   cd "${BLD}"
 
   log "Configuring glibc (headers only)..."
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
@@ -502,18 +645,17 @@ step_glibc_headers() {
     --disable-sanity-checks \
     libc_cv_slibdir=/lib \
     libc_cv_forced_unwind=yes \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
   mkdir -p "${SYSROOT}/usr/include" "${SYSROOT}/usr/lib" "${SYSROOT}/lib" "${SYSROOT}/lib64"
 
   log "Installing glibc headers..."
-  make install-bootstrap-headers=yes install-headers \
+  make -j"${JOBS}" install-bootstrap-headers=yes install-headers \
     DESTDIR="${SYSROOT}" \
-    2>&1 | tee "${BLD}/install-headers.log"
+    >"${BLD}/install-headers.log" 2>&1
 
   log "Building glibc startup files..."
-  make -j"${JOBS}" csu/subdir_lib \
-    2>&1 | tee "${BLD}/csu.log"
+  make -j"${JOBS}" csu/subdir_lib >"${BLD}/csu.log" 2>&1
 
   install -v csu/crt1.o csu/crti.o csu/crtn.o "${SYSROOT}/usr/lib/"
 
@@ -542,15 +684,14 @@ step_libgcc() {
   local BLD="${BUILD_DIR}/gcc-stage1"
   [[ -d "${BLD}" ]] || die "GCC Stage 1 build directory not found: ${BLD}"
 
+  mkdir -p "${BUILD_DIR}/libgcc"
   cd "${BLD}"
 
   log "Building target libgcc (${JOBS} jobs)..."
-  make -j"${JOBS}" all-target-libgcc \
-    2>&1 | tee "${BUILD_DIR}/libgcc/build.log"
+  make -j"${JOBS}" all-target-libgcc >"${BUILD_DIR}/libgcc/build.log" 2>&1
 
   log "Installing target libgcc..."
-  make install-target-libgcc \
-    2>&1 | tee "${BUILD_DIR}/libgcc/install.log"
+  make install-target-libgcc >"${BUILD_DIR}/libgcc/install.log" 2>&1
 
   log "target libgcc complete ✓"
   mark_done "libgcc"
@@ -567,13 +708,19 @@ step_glibc_full() {
   local BLD="${BUILD_DIR}/glibc"
   [[ -d "${SRC}" ]] || die "glibc source not found: ${SRC}"
 
+  mkdir -p "${BLD}"
   cd "${BLD}"
+
+  local GLIBC_CXX=""
+  command -v "${TARGET}-g++" &>/dev/null && GLIBC_CXX="${TARGET}-g++"
 
   log "Configuring glibc (full build)..."
   CC="${TARGET}-gcc" \
-  CXX="${TARGET}-g++" \
+  CXX="${GLIBC_CXX}" \
   AR="${TARGET}-ar" \
   RANLIB="${TARGET}-ranlib" \
+  CFLAGS="${TARGET_CFLAGS}" \
+  CXXFLAGS="${TARGET_CXXFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
@@ -584,17 +731,16 @@ step_glibc_full() {
     --enable-stack-protector=strong \
     --disable-nls \
     --disable-werror \
+    --disable-profile \
     libc_cv_slibdir=/lib \
     libc_cv_forced_unwind=yes \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
   log "Building glibc (${JOBS} jobs)..."
-  make -j"${JOBS}" \
-    2>&1 | tee "${BLD}/build.log"
+  make -j"${JOBS}" >"${BLD}/build.log" 2>&1
 
   log "Installing glibc to sysroot..."
-  make install DESTDIR="${SYSROOT}" \
-    2>&1 | tee "${BLD}/install.log"
+  make -j"${JOBS}" install DESTDIR="${SYSROOT}" >"${BLD}/install.log" 2>&1
 
   log "glibc full build complete ✓"
   mark_done "glibc-full"
@@ -611,52 +757,81 @@ step_gcc_stage2() {
   local BLD="${BUILD_DIR}/gcc-stage2"
   [[ -d "${SRC}" ]] || die "GCC source not found: ${SRC}"
 
-  log "Cleaning stale build directory..."
-  rm -rf "${BLD}"
+  if [[ "${CLEAN_STAGE2}" == "1" ]]; then
+    log "CLEAN_STAGE2=1 — removing previous build directory..."
+    rm -rf "${BLD}"
+  fi
   mkdir -p "${BLD}"
   cd "${BLD}"
 
-  log "Configuring GCC Stage 2..."
-  "${SRC}/configure" \
-    --prefix="${TOOLCHAIN_DIR}" \
-    --build="$(uname -m)-linux-gnu" \
-    --host="$(uname -m)-linux-gnu" \
-    --target="${TARGET}" \
-    --with-sysroot="${SYSROOT}" \
-    --enable-languages=c,c++ \
-    --enable-shared \
-    --enable-threads=posix \
-    --enable-__cxa_atexit \
-    --enable-clocale=gnu \
-    --disable-libstdcxx-backtrace \
-    --disable-libstdcxx-pch \
-    --with-native-system-header-dir=/usr/include \
-    --enable-lto \
-    --enable-default-pie \
-    --enable-default-ssp \
-    --disable-nls \
-    --disable-multilib \
-    --disable-bootstrap \
-    --disable-libgomp \
-    --disable-libitm \
-    --disable-libsanitizer \
-    --disable-libquadmath \
-    --disable-libvtv \
-    --disable-libssp \
-    2>&1 | tee "${BLD}/configure.log"
+  local LTO_FLAG="--disable-lto"
+  [[ "${ENABLE_LTO}" == "1" ]] && LTO_FLAG="--enable-lto"
 
-  log "Building GCC Stage 2 (${JOBS} jobs)..."
-  make -j"${JOBS}" \
-    2>&1 | tee "${BLD}/build.log"
+  if [[ ! -f "${BLD}/Makefile" ]]; then
+    log "Configuring GCC Stage 2 (${LTO_FLAG})..."
+    CC="${HOST_CC}" \
+    CXX="${HOST_CXX}" \
+    CFLAGS="${HOST_CFLAGS}" \
+    CXXFLAGS="${HOST_CXXFLAGS}" \
+    CFLAGS_FOR_TARGET="${TARGET_CFLAGS}" \
+    CXXFLAGS_FOR_TARGET="${TARGET_CXXFLAGS}" \
+    "${SRC}/configure" \
+      --prefix="${TOOLCHAIN_DIR}" \
+      --build="$(uname -m)-linux-gnu" \
+      --host="$(uname -m)-linux-gnu" \
+      --target="${TARGET}" \
+      --with-sysroot="${SYSROOT}" \
+      --enable-languages=c,c++ \
+      --enable-checking=release \
+      --enable-shared \
+      --enable-threads=posix \
+      --enable-__cxa_atexit \
+      --enable-clocale=gnu \
+      --disable-libstdcxx-backtrace \
+      --disable-libstdcxx-pch \
+      --with-native-system-header-dir=/usr/include \
+      "${LTO_FLAG}" \
+      --enable-default-pie \
+      --enable-default-ssp \
+      --disable-nls \
+      --disable-multilib \
+      --disable-bootstrap \
+      --disable-libgomp \
+      --disable-libitm \
+      --disable-libsanitizer \
+      --disable-libquadmath \
+      --disable-libvtv \
+      --disable-libssp \
+      >"${BLD}/configure.log" 2>&1
+  else
+    info "Reusing existing GCC Stage 2 Makefile (set CLEAN_STAGE2=1 to force clean)."
+  fi
+
+  log "Building GCC Stage 2 core targets (${JOBS} jobs)..."
+  make -j"${JOBS}" all-gcc all-target-libgcc all-target-libstdc++-v3 >"${BLD}/build.log" 2>&1
 
   log "Installing GCC Stage 2..."
-  make install \
-    2>&1 | tee "${BLD}/install.log"
+  make install-gcc install-target-libgcc install-target-libstdc++-v3 >"${BLD}/install.log" 2>&1
 
   ln -sfv "${TARGET}-gcc" "${TOOLCHAIN_DIR}/bin/${TARGET}-cc" 2>/dev/null || true
 
   log "GCC Stage 2 complete ✓"
   mark_done "gcc-stage2"
+}
+
+# ─── Helper for safe concurrent DESTDIR installs ─────────────────────────────
+install_to_sysroot() {
+  local bld="$1"
+  local log_file="$2"
+  shift 2
+  if command -v flock &>/dev/null; then
+    (
+      flock -x 200
+      make -C "${bld}" "$@" DESTDIR="${SYSROOT}" >"${log_file}" 2>&1
+    ) 200>"${BUILD_DIR}/.sysroot-install.lock"
+  else
+    make -C "${bld}" "$@" DESTDIR="${SYSROOT}" >"${log_file}" 2>&1
+  fi
 }
 
 # =============================================================================
@@ -673,6 +848,7 @@ step_ncurses() {
   mkdir -p "${BLD}"; cd "${BLD}"
 
   CC="${TARGET}-gcc" \
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
@@ -680,16 +856,18 @@ step_ncurses() {
     --with-shared \
     --without-debug \
     --without-ada \
+    --without-manpages \
+    --without-tests \
     --enable-widec \
     --enable-pc-files \
     --with-pkg-config-libdir=/usr/lib/pkgconfig \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
-  make -j"${JOBS}" 2>&1 | tee "${BLD}/build.log"
-  make install DESTDIR="${SYSROOT}" 2>&1 | tee "${BLD}/install.log"
+  make -j"${JOBS}" >"${BLD}/build.log" 2>&1
+  install_to_sysroot "${BLD}" "${BLD}/install.log" install
 
   for lib in ncurses form panel menu; do
-    ln -sfv lib${lib}w.so "${SYSROOT}/usr/lib/lib${lib}.so" 2>/dev/null || true
+    ln -sfv "lib${lib}w.so" "${SYSROOT}/usr/lib/lib${lib}.so" 2>/dev/null || true
   done
 
   log "Ncurses complete ✓"
@@ -710,18 +888,17 @@ step_readline() {
   mkdir -p "${BLD}"; cd "${BLD}"
 
   CC="${TARGET}-gcc" \
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
     --build="$(uname -m)-linux-gnu" \
     --enable-shared \
     --disable-static \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
-  make -j"${JOBS}" SHLIB_LIBS="-lncursesw" \
-    2>&1 | tee "${BLD}/build.log"
-  make install DESTDIR="${SYSROOT}" \
-    2>&1 | tee "${BLD}/install.log"
+  make -j"${JOBS}" SHLIB_LIBS="-lncursesw" >"${BLD}/build.log" 2>&1
+  install_to_sysroot "${BLD}" "${BLD}/install.log" install
 
   log "Readline complete ✓"
   mark_done "readline"
@@ -741,6 +918,7 @@ step_bash() {
   mkdir -p "${BLD}"; cd "${BLD}"
 
   CC="${TARGET}-gcc" \
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
@@ -748,10 +926,10 @@ step_bash() {
     --without-bash-malloc \
     --with-installed-readline="${SYSROOT}/usr" \
     bash_cv_strtold_broken=no \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
-  make -j"${JOBS}" 2>&1 | tee "${BLD}/build.log"
-  make install DESTDIR="${SYSROOT}" 2>&1 | tee "${BLD}/install.log"
+  make -j"${JOBS}" >"${BLD}/build.log" 2>&1
+  install_to_sysroot "${BLD}" "${BLD}/install.log" install
 
   ln -sfv bash "${SYSROOT}/usr/bin/sh" 2>/dev/null || true
 
@@ -760,54 +938,58 @@ step_bash() {
 }
 
 # =============================================================================
-#  STEP 15 — Build Coreutils (target)
+#  STEPS 15–22 — Independent Userland Packages (built in parallel)
 # =============================================================================
 step_coreutils() {
-  step "STEP 15 — Building Coreutils ${VER_COREUTILS} for target"
-  is_done "coreutils" && { info "Already done — skipping."; return 0; }
+  local pkg_jobs="${1:-${JOBS}}"
+  is_done "coreutils" && { info "coreutils already done — skipping."; return 0; }
 
   local SRC="${SOURCES_DIR}/coreutils-${VER_COREUTILS}"
   local BLD="${BUILD_DIR}/coreutils"
   [[ -d "${SRC}" ]] || die "coreutils source not found: ${SRC}"
 
   mkdir -p "${BLD}"; cd "${BLD}"
+  log "[coreutils] Configuring & building (${pkg_jobs} jobs)..."
 
+  FORCE_UNSAFE_CONFIGURE=1 \
   CC="${TARGET}-gcc" \
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
     --build="$(uname -m)-linux-gnu" \
+    --disable-nls \
     --enable-install-program=hostname \
     --enable-no-install-program=kill,uptime \
     gl_cv_macro_MB_CUR_MAX_good=y \
     fu_cv_sys_mounted_mtab=yes \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
-  make -j"${JOBS}" 2>&1 | tee "${BLD}/build.log"
-  make install DESTDIR="${SYSROOT}" 2>&1 | tee "${BLD}/install.log"
+  make -j"${pkg_jobs}" >"${BLD}/build.log" 2>&1
+  install_to_sysroot "${BLD}" "${BLD}/install.log" install
 
   log "Coreutils complete ✓"
   mark_done "coreutils"
 }
 
-# =============================================================================
-#  STEP 16 — Build Inetutils (target)
-# =============================================================================
 step_inetutils() {
-  step "STEP 16 — Building Inetutils ${VER_INETUTILS} for target"
-  is_done "inetutils" && { info "Already done — skipping."; return 0; }
+  local pkg_jobs="${1:-${JOBS}}"
+  is_done "inetutils" && { info "inetutils already done — skipping."; return 0; }
 
   local SRC="${SOURCES_DIR}/inetutils-${VER_INETUTILS}"
   local BLD="${BUILD_DIR}/inetutils"
   [[ -d "${SRC}" ]] || die "inetutils source not found: ${SRC}"
 
   mkdir -p "${BLD}"; cd "${BLD}"
+  log "[inetutils] Configuring & building (${pkg_jobs} jobs)..."
 
   CC="${TARGET}-gcc" \
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
     --build="$(uname -m)-linux-gnu" \
+    --disable-nls \
     --disable-servers \
     --disable-dnsdomainname \
     --disable-hostname \
@@ -821,231 +1003,483 @@ step_inetutils() {
     --disable-whois \
     --disable-ifconfig \
     --disable-traceroute \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
-  make -j"${JOBS}" 2>&1 | tee "${BLD}/build.log"
-  make install DESTDIR="${SYSROOT}" 2>&1 | tee "${BLD}/install.log"
+  make -j"${pkg_jobs}" >"${BLD}/build.log" 2>&1
+  install_to_sysroot "${BLD}" "${BLD}/install.log" install
 
   log "Inetutils complete ✓"
   mark_done "inetutils"
 }
 
-# =============================================================================
-#  STEP 17 — Build sed (target)
-# =============================================================================
 step_sed() {
-  step "STEP 17 — Building sed ${VER_SED} for target"
-  is_done "sed" && { info "Already done — skipping."; return 0; }
+  local pkg_jobs="${1:-${JOBS}}"
+  is_done "sed" && { info "sed already done — skipping."; return 0; }
 
   local SRC="${SOURCES_DIR}/sed-${VER_SED}"
   local BLD="${BUILD_DIR}/sed"
   [[ -d "${SRC}" ]] || die "sed source not found: ${SRC}"
 
   mkdir -p "${BLD}"; cd "${BLD}"
+  log "[sed] Configuring & building (${pkg_jobs} jobs)..."
 
   CC="${TARGET}-gcc" \
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
     --build="$(uname -m)-linux-gnu" \
     --disable-nls \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
-  make -j"${JOBS}" 2>&1 | tee "${BLD}/build.log"
-  make install DESTDIR="${SYSROOT}" 2>&1 | tee "${BLD}/install.log"
+  make -j"${pkg_jobs}" >"${BLD}/build.log" 2>&1
+  install_to_sysroot "${BLD}" "${BLD}/install.log" install
 
   log "sed complete ✓"
   mark_done "sed"
 }
 
-# =============================================================================
-#  STEP 18 — Build gawk (target)
-# =============================================================================
 step_gawk() {
-  step "STEP 18 — Building gawk ${VER_GAWK} for target"
-  is_done "gawk" && { info "Already done — skipping."; return 0; }
+  local pkg_jobs="${1:-${JOBS}}"
+  is_done "gawk" && { info "gawk already done — skipping."; return 0; }
 
   local SRC="${SOURCES_DIR}/gawk-${VER_GAWK}"
   local BLD="${BUILD_DIR}/gawk"
   [[ -d "${SRC}" ]] || die "gawk source not found: ${SRC}"
 
   mkdir -p "${BLD}"; cd "${BLD}"
+  log "[gawk] Configuring & building (${pkg_jobs} jobs)..."
 
   CC="${TARGET}-gcc" \
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
     --build="$(uname -m)-linux-gnu" \
     --disable-nls \
     --without-mpfr \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
-  make -j"${JOBS}" 2>&1 | tee "${BLD}/build.log"
-  make install DESTDIR="${SYSROOT}" 2>&1 | tee "${BLD}/install.log"
+  make -j"${pkg_jobs}" >"${BLD}/build.log" 2>&1
+  install_to_sysroot "${BLD}" "${BLD}/install.log" install
 
   log "gawk complete ✓"
   mark_done "gawk"
 }
 
-# =============================================================================
-#  STEP 19 — Build m4 (target)
-# =============================================================================
 step_m4() {
-  step "STEP 19 — Building m4 ${VER_M4} for target"
-  is_done "m4" && { info "Already done — skipping."; return 0; }
+  local pkg_jobs="${1:-${JOBS}}"
+  is_done "m4" && { info "m4 already done — skipping."; return 0; }
 
   local SRC="${SOURCES_DIR}/m4-${VER_M4}"
   local BLD="${BUILD_DIR}/m4"
   [[ -d "${SRC}" ]] || die "m4 source not found: ${SRC}"
 
   mkdir -p "${BLD}"; cd "${BLD}"
+  log "[m4] Configuring & building (${pkg_jobs} jobs)..."
 
   CC="${TARGET}-gcc" \
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
     --build="$(uname -m)-linux-gnu" \
     --disable-nls \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
-  make -j"${JOBS}" 2>&1 | tee "${BLD}/build.log"
-  make install DESTDIR="${SYSROOT}" 2>&1 | tee "${BLD}/install.log"
+  make -j"${pkg_jobs}" >"${BLD}/build.log" 2>&1
+  install_to_sysroot "${BLD}" "${BLD}/install.log" install
 
   log "m4 complete ✓"
   mark_done "m4"
 }
 
-# =============================================================================
-#  STEP 20 — Build diffutils (target)
-# =============================================================================
 step_diffutils() {
-  step "STEP 20 — Building diffutils ${VER_DIFFUTILS} for target"
-  is_done "diffutils" && { info "Already done — skipping."; return 0; }
+  local pkg_jobs="${1:-${JOBS}}"
+  is_done "diffutils" && { info "diffutils already done — skipping."; return 0; }
 
   local SRC="${SOURCES_DIR}/diffutils-${VER_DIFFUTILS}"
   local BLD="${BUILD_DIR}/diffutils"
   [[ -d "${SRC}" ]] || die "diffutils source not found: ${SRC}"
 
   mkdir -p "${BLD}"; cd "${BLD}"
+  log "[diffutils] Configuring & building (${pkg_jobs} jobs)..."
 
   CC="${TARGET}-gcc" \
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
     --build="$(uname -m)-linux-gnu" \
     --disable-nls \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
-  make -j"${JOBS}" 2>&1 | tee "${BLD}/build.log"
-  make install DESTDIR="${SYSROOT}" 2>&1 | tee "${BLD}/install.log"
+  make -j"${pkg_jobs}" >"${BLD}/build.log" 2>&1
+  install_to_sysroot "${BLD}" "${BLD}/install.log" install
 
   log "diffutils complete ✓"
   mark_done "diffutils"
 }
 
-# =============================================================================
-#  STEP 21 — Build findutils (target)
-# =============================================================================
 step_findutils() {
-  step "STEP 21 — Building findutils ${VER_FINDUTILS} for target"
-  is_done "findutils" && { info "Already done — skipping."; return 0; }
+  local pkg_jobs="${1:-${JOBS}}"
+  is_done "findutils" && { info "findutils already done — skipping."; return 0; }
 
   local SRC="${SOURCES_DIR}/findutils-${VER_FINDUTILS}"
   local BLD="${BUILD_DIR}/findutils"
   [[ -d "${SRC}" ]] || die "findutils source not found: ${SRC}"
 
   mkdir -p "${BLD}"; cd "${BLD}"
+  log "[findutils] Configuring & building (${pkg_jobs} jobs)..."
 
   CC="${TARGET}-gcc" \
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
     --build="$(uname -m)-linux-gnu" \
     --disable-nls \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
-  make -j"${JOBS}" 2>&1 | tee "${BLD}/build.log"
-  make install DESTDIR="${SYSROOT}" 2>&1 | tee "${BLD}/install.log"
+  make -j"${pkg_jobs}" >"${BLD}/build.log" 2>&1
+  install_to_sysroot "${BLD}" "${BLD}/install.log" install
 
   log "findutils complete ✓"
   mark_done "findutils"
 }
 
-# =============================================================================
-#  STEP 22 — Build grep (target)
-# =============================================================================
 step_grep() {
-  step "STEP 22 — Building grep ${VER_GREP} for target"
-  is_done "grep" && { info "Already done — skipping."; return 0; }
+  local pkg_jobs="${1:-${JOBS}}"
+  is_done "grep" && { info "grep already done — skipping."; return 0; }
 
   local SRC="${SOURCES_DIR}/grep-${VER_GREP}"
   local BLD="${BUILD_DIR}/grep"
   [[ -d "${SRC}" ]] || die "grep source not found: ${SRC}"
 
   mkdir -p "${BLD}"; cd "${BLD}"
+  log "[grep] Configuring & building (${pkg_jobs} jobs)..."
 
   CC="${TARGET}-gcc" \
+  CFLAGS="${TARGET_CFLAGS}" \
   "${SRC}/configure" \
     --prefix=/usr \
     --host="${TARGET}" \
     --build="$(uname -m)-linux-gnu" \
     --disable-nls \
-    2>&1 | tee "${BLD}/configure.log"
+    >"${BLD}/configure.log" 2>&1
 
-  make -j"${JOBS}" 2>&1 | tee "${BLD}/build.log"
-  make install DESTDIR="${SYSROOT}" 2>&1 | tee "${BLD}/install.log"
+  make -j"${pkg_jobs}" >"${BLD}/build.log" 2>&1
+  install_to_sysroot "${BLD}" "${BLD}/install.log" install
 
   log "grep complete ✓"
   mark_done "grep"
 }
 
+step_userland_parallel() {
+  step "STEPS 15–22 — Building independent target utilities in parallel"
+  local pkgs=(step_coreutils step_inetutils step_sed step_gawk step_m4 step_findutils step_grep)
+  local workers="${USERLAND_PARALLEL}"
+  (( workers > JOBS )) && workers="${JOBS}"
+  (( workers < 1 )) && workers=1
+  local pkg_jobs=$(( (JOBS + workers - 1) / workers ))
+  (( pkg_jobs < 1 )) && pkg_jobs=1
+
+  info "Running ${#pkgs[@]} packages with up to ${workers} concurrent workers (${pkg_jobs} make jobs each)..."
+
+  local pids=()
+  local names=()
+  local running=0
+
+  for fn in "${pkgs[@]}"; do
+    ( "${fn}" "${pkg_jobs}" ) &
+    pids+=("$!")
+    names+=("${fn}")
+    running=$(( running + 1 ))
+    if (( running >= workers )); then
+      wait -n || true
+      running=$(( running - 1 ))
+    fi
+  done
+
+  local failed=0
+  for i in "${!pids[@]}"; do
+    if ! wait "${pids[$i]}"; then
+      warn "Parallel userland build failed: ${names[$i]} (check ${BUILD_DIR}/${names[$i]#step_}/)"
+      failed=1
+    fi
+  done
+  (( failed == 0 )) || die "One or more target utility builds failed."
+  log "All independent target utilities complete ✓"
+}
 
 # =============================================================================
-#  STEP 23 — Finalize sysroot layout
+#  STEP 23 — Finalize sysroot layout, runtime libs, strip & PID-1 /init
 # =============================================================================
 step_finalize_layout() {
-  step "STEP 23 — Finalizing MochiLinux sysroot layout"
+  step "STEP 23 — Finalizing ${DISTRO_NAME} sysroot layout & PID-1 /init"
   is_done "finalize-layout" && { info "Already done — skipping."; return 0; }
 
-  mkdir -p "${SYSROOT}/lib64" "${SYSROOT}/usr/bin" "${SYSROOT}/usr/lib"
+  mkdir -p "${SYSROOT}/lib64" "${SYSROOT}/usr/bin" "${SYSROOT}/usr/lib" \
+           "${SYSROOT}/dev" "${SYSROOT}/proc" "${SYSROOT}/sys" "${SYSROOT}/run"
 
-  # x86_64 dynamic loader compatibility. Some glibc configurations install
-  # ld-linux under /lib; keep /lib64 available without hard failing.
+  # Ensure both /lib and /lib64 expose ld-linux-x86-64.so.2
   if [[ -f "${SYSROOT}/lib/ld-linux-x86-64.so.2" && ! -e "${SYSROOT}/lib64/ld-linux-x86-64.so.2" ]]; then
-    mv -v "${SYSROOT}/lib/ld-linux-x86-64.so.2" "${SYSROOT}/lib64/"
+    cp -a "${SYSROOT}/lib/ld-linux-x86-64.so.2" "${SYSROOT}/lib64/ld-linux-x86-64.so.2"
   fi
+
+  # Install target GCC runtime shared libraries (libgcc_s, libstdc++) into sysroot
+  for libdir in "${TOOLCHAIN_DIR}/${TARGET}/lib64" "${TOOLCHAIN_DIR}/${TARGET}/lib"; do
+    if [[ -d "${libdir}" ]]; then
+      cp -a "${libdir}"/libgcc_s.so* "${SYSROOT}/usr/lib/" 2>/dev/null || true
+      cp -a "${libdir}"/libstdc++.so* "${SYSROOT}/usr/lib/" 2>/dev/null || true
+    fi
+  done
 
   if [[ -f "${SYSROOT}/usr/bin/bash" && ! -e "${SYSROOT}/bin" ]]; then
     ln -sfv usr/bin "${SYSROOT}/bin" 2>/dev/null || true
   fi
+  if [[ -f "${SYSROOT}/usr/bin/bash" && ! -e "${SYSROOT}/usr/bin/sh" ]]; then
+    ln -sfv bash "${SYSROOT}/usr/bin/sh" 2>/dev/null || true
+  fi
 
-  log "Sysroot layout finalized ✓"
+  # Build minimal C PID-1 /init binary using our cross-compiler (mounts virtual FS directly via syscalls)
+  log "Compiling PID-1 /init binary..."
+  cat > "${BUILD_DIR}/init.c" << 'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void safe_mkdir(const char *path, mode_t mode) {
+    if (mkdir(path, mode) != 0 && errno != EEXIST) {
+        perror(path);
+    }
+}
+
+static void safe_mount(const char *src, const char *target, const char *fstype, unsigned long flags) {
+    if (mount(src, target, fstype, flags, NULL) != 0 && errno != EBUSY) {
+        fprintf(stderr, "init: mount %s -> %s (%s) failed: %s\n", src, target, fstype, strerror(errno));
+    }
+}
+
+static void print_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char buf[512];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        (void)fwrite(buf, 1, n, stdout);
+    }
+    fclose(f);
+}
+
+int main(void) {
+    safe_mkdir("/dev", 0755);
+    safe_mkdir("/proc", 0555);
+    safe_mkdir("/sys", 0555);
+    safe_mkdir("/run", 0755);
+    safe_mkdir("/tmp", 01777);
+
+    safe_mount("devtmpfs", "/dev", "devtmpfs", 0);
+    safe_mount("proc", "/proc", "proc", 0);
+    safe_mount("sysfs", "/sys", "sysfs", 0);
+    safe_mount("tmpfs", "/run", "tmpfs", 0);
+    safe_mount("tmpfs", "/tmp", "tmpfs", 0);
+    safe_mkdir("/dev/pts", 0755);
+    safe_mount("devpts", "/dev/pts", "devpts", 0);
+
+    int fd = open("/dev/console", O_RDWR);
+    if (fd >= 0) {
+        dup2(fd, STDIN_FILENO);
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        if (fd > 2) close(fd);
+    }
+
+    setenv("PATH", "/usr/bin:/usr/sbin:/bin:/sbin", 1);
+    setenv("HOME", "/root", 1);
+    setenv("TERM", "linux", 1);
+    setenv("PS1", "[\\u@mochilinux \\W]# ", 1);
+
+    printf("\n=== MochiLinux Live Environment Ready ===\n");
+    print_file("/etc/os-release");
+    printf("\n");
+    fflush(stdout);
+
+    for (;;) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            char *argv[] = { "/usr/bin/bash", "--login", NULL };
+            execv(argv[0], argv);
+            perror("execv /usr/bin/bash");
+            _exit(127);
+        } else if (pid > 0) {
+            for (;;) {
+                int status = 0;
+                pid_t done = waitpid(-1, &status, 0);
+                if (done == pid) break;
+                if (done < 0 && errno != EINTR) break;
+            }
+            printf("\ninit: shell exited — respawning /usr/bin/bash...\n");
+            fflush(stdout);
+            sleep(1);
+        } else {
+            perror("fork");
+            sleep(2);
+        }
+    }
+    return 0;
+}
+EOF
+  "${TARGET}-gcc" -O2 -Wall -o "${SYSROOT}/init" "${BUILD_DIR}/init.c"
+  chmod 0755 "${SYSROOT}/init"
+
+  # Strip debug symbols to shrink rootfs/toolchain and speed up compression dramatically
+  if [[ "${KEEP_DEBUG}" != "1" ]]; then
+    log "Stripping debug symbols from sysroot & toolchain (set KEEP_DEBUG=1 to keep)..."
+    local tstrip="${TOOLCHAIN_DIR}/bin/${TARGET}-strip"
+    if [[ -x "${tstrip}" ]]; then
+      find "${SYSROOT}" -type f -perm -0111 ! -name '*.so*' ! -name '*.o' ! -name '*.a' ! -name 'vmlinuz*' -print0 \
+        | xargs -0 -r -P "${JOBS}" "${tstrip}" --strip-unneeded 2>/dev/null || true
+      find "${SYSROOT}" -type f -name '*.so*' ! -name 'ld-*.so*' -print0 \
+        | xargs -0 -r -P "${JOBS}" "${tstrip}" --strip-debug 2>/dev/null || true
+      find "${SYSROOT}" -type f -name '*.a' -print0 \
+        | xargs -0 -r -P "${JOBS}" "${tstrip}" --strip-debug 2>/dev/null || true
+    fi
+    if command -v strip &>/dev/null; then
+      find "${TOOLCHAIN_DIR}/bin" "${TOOLCHAIN_DIR}/libexec" -type f -perm -0111 -print0 2>/dev/null \
+        | xargs -0 -r -P "${JOBS}" strip --strip-unneeded 2>/dev/null || true
+    fi
+  fi
+
+  log "Sysroot layout & /init finalized ✓"
   mark_done "finalize-layout"
 }
 
 # =============================================================================
-#  STEP 24 — Create artifacts
+#  STEP 24 — Create compressed tar.xz artifacts (multi-threaded xz -T0)
 # =============================================================================
 step_create_artifacts() {
-  step "STEP 24 — Creating MochiLinux artifacts"
+  step "STEP 24 — Creating ${DISTRO_NAME} release tarballs (parallel xz -T0)"
   is_done "artifacts" && { info "Already done — skipping."; return 0; }
 
   mkdir -p "${ARTIFACTS_DIR}/release"
   local DATE_TAG
   DATE_TAG="$(date +%Y%m%d)"
-  local ROOTFS_ARTIFACT="${ARTIFACTS_DIR}/release/mochilinux-rootfs-${TARGET}-${DATE_TAG}.tar.xz"
-  local TOOLCHAIN_ARTIFACT="${ARTIFACTS_DIR}/release/mochilinux-toolchain-${TARGET}-${DATE_TAG}.tar.xz"
+  local ROOTFS_ARTIFACT="${ARTIFACTS_DIR}/release/${DISTRO_SLUG}-rootfs-${TARGET}-${DATE_TAG}.tar.xz"
+  local TOOLCHAIN_ARTIFACT="${ARTIFACTS_DIR}/release/${DISTRO_SLUG}-toolchain-${TARGET}-${DATE_TAG}.tar.xz"
 
-  log "Packing rootfs: ${ROOTFS_ARTIFACT}"
-  tar -C "${SYSROOT}" --numeric-owner -cJf "${ROOTFS_ARTIFACT}" .
+  log "Packing rootfs (XZ_OPT=-T0 -3): ${ROOTFS_ARTIFACT}"
+  XZ_OPT="-T0 -3" tar -C "${SYSROOT}" --numeric-owner -cJf "${ROOTFS_ARTIFACT}" .
 
-  log "Packing toolchain: ${TOOLCHAIN_ARTIFACT}"
-  tar -C "${TOOLCHAIN_DIR}" --numeric-owner -cJf "${TOOLCHAIN_ARTIFACT}" .
+  if [[ "${SKIP_TOOLCHAIN_TARBALL}" != "1" ]]; then
+    log "Packing toolchain (XZ_OPT=-T0 -3): ${TOOLCHAIN_ARTIFACT}"
+    XZ_OPT="-T0 -3" tar -C "${TOOLCHAIN_DIR}" --numeric-owner -cJf "${TOOLCHAIN_ARTIFACT}" .
+  else
+    info "SKIP_TOOLCHAIN_TARBALL=1 — skipping toolchain tarball."
+  fi
 
-  log "Artifacts complete ✓"
-  log "Rootfs artifact    : ${ROOTFS_ARTIFACT}"
-  log "Toolchain artifact : ${TOOLCHAIN_ARTIFACT}"
+  log "Tarball artifacts complete ✓"
   mark_done "artifacts"
+}
+
+# =============================================================================
+#  STEP 25 — Build Bootable Hybrid BIOS + UEFI Live ISO
+# =============================================================================
+step_build_iso() {
+  if [[ "${BUILD_ISO}" != "1" ]]; then
+    info "BUILD_ISO=0 — skipping ISO build."
+    return 0
+  fi
+
+  step "STEP 25 — Building Bootable ${DISTRO_NAME} Live ISO (BIOS + UEFI)"
+  is_done "build-iso" && { info "Already done — skipping."; return 0; }
+
+  need_cmd cpio
+  need_cmd xorriso
+  local GRUB_MKRESCUE=""
+  for cmd in grub-mkrescue grub2-mkrescue; do
+    if command -v "${cmd}" &>/dev/null; then
+      GRUB_MKRESCUE="${cmd}"
+      break
+    fi
+  done
+  [[ -n "${GRUB_MKRESCUE}" ]] || die "grub-mkrescue / grub2-mkrescue not found — install grub tools."
+
+  mkdir -p "${ARTIFACTS_DIR}/release"
+  local DATE_TAG
+  DATE_TAG="$(date +%Y%m%d)"
+  local ISO_STAGING="${BUILD_DIR}/iso-root"
+  local ISO_ARTIFACT="${ARTIFACTS_DIR}/release/${DISTRO_SLUG}-${TARGET}-${DATE_TAG}.iso"
+
+  rm -rf "${ISO_STAGING}"
+  mkdir -p "${ISO_STAGING}/boot/grub"
+
+  # 1. Obtain kernel (use prebuilt kernel from mcrootfs.tar.xz unless BUILD_KERNEL=1 or missing)
+  local KERNEL_IMG="${SYSROOT}/System/Library/Kernel/vmlinuz"
+  if [[ "${BUILD_KERNEL}" == "1" ]] || [[ ! -f "${KERNEL_IMG}" ]]; then
+    log "Compiling Linux ${VER_LINUX} kernel (defconfig, ${JOBS} jobs)..."
+    local KSRC="${SOURCES_DIR}/linux-${VER_LINUX}"
+    local KBLD="${BUILD_DIR}/linux-kernel"
+    mkdir -p "${KBLD}"
+    make -C "${KSRC}" O="${KBLD}" ARCH="$(uname -m | sed 's/x86_64/x86/')" defconfig >"${KBLD}/defconfig.log" 2>&1
+    make -C "${KSRC}" O="${KBLD}" ARCH="$(uname -m | sed 's/x86_64/x86/')" -j"${JOBS}" bzImage >"${KBLD}/build.log" 2>&1
+    KERNEL_IMG="${KBLD}/arch/x86/boot/bzImage"
+  else
+    log "Using prebuilt kernel from rootfs template: ${KERNEL_IMG}"
+  fi
+  cp -v "${KERNEL_IMG}" "${ISO_STAGING}/boot/vmlinuz"
+
+  # 2. Pack sysroot into gzip-compressed initramfs (boots in RAM on any kernel with zero module deps)
+  local GZIP_BIN="gzip"
+  command -v pigz &>/dev/null && GZIP_BIN="pigz"
+  log "Creating initramfs (${GZIP_BIN})..."
+  (
+    cd "${SYSROOT}"
+    find . -mindepth 1 ! -path './System/Library/Kernel/vmlinuz' \
+      | LC_ALL=C sort \
+      | cpio -o -H newc --owner=0:0 --quiet \
+      | "${GZIP_BIN}" -6 > "${ISO_STAGING}/boot/initrd.img"
+  )
+
+  # 3. Write GRUB boot configuration (dual VGA + serial console)
+  cat > "${ISO_STAGING}/boot/grub/grub.cfg" << EOF
+set timeout=3
+set default=0
+
+menuentry "${DISTRO_NAME} Live (VGA + Serial)" {
+    linux /boot/vmlinuz console=tty0 console=ttyS0,115200 rdinit=/init
+    initrd /boot/initrd.img
+}
+
+menuentry "${DISTRO_NAME} Live (VGA Only)" {
+    linux /boot/vmlinuz console=tty0 rdinit=/init
+    initrd /boot/initrd.img
+}
+EOF
+
+  # 4. Generate hybrid BIOS + UEFI ISO
+  log "Generating ISO via ${GRUB_MKRESCUE} -> ${ISO_ARTIFACT}"
+  "${GRUB_MKRESCUE}" -o "${ISO_ARTIFACT}" "${ISO_STAGING}" -- -volid "${ISO_VOLUME_ID}" \
+    >"${BUILD_DIR}/iso-build.log" 2>&1
+
+  [[ -s "${ISO_ARTIFACT}" ]] || die "ISO generation produced an empty or missing file: ${ISO_ARTIFACT}"
+
+  if [[ -n "${ISO_OUT_DIR}" ]]; then
+    mkdir -p "${ISO_OUT_DIR}"
+    cp -fv "${ISO_ARTIFACT}" "${ISO_OUT_DIR}/"
+  fi
+
+  log "Bootable ISO complete ✓ : ${ISO_ARTIFACT} ($(du -h "${ISO_ARTIFACT}" | cut -f1))"
+  mark_done "build-iso"
 }
 
 # =============================================================================
@@ -1054,61 +1488,37 @@ step_create_artifacts() {
 main() {
   prompt_project_dir
   setup_dirs
+  setup_host_compilers
   banner
-  
-  # Step 1: Initialize Workspace
-  step_init_workspace
-  
-  # Step 2: Install host dependencies (pacman / apt / dnf)
-  step_install_deps
-  
-  # Step 3 & 4: Get and prep sources
-  step_download
-  step_extract
-  
-  # Step 5: Setup directory tree
-  step_prepare_env
-  
-  # Step 5b: Fetch & extract rootfs template
-  step_rootfs_template
 
-  # Step 6: Kernel headers
-  step_linux_headers
-  
-  # Step 7 & 8: Initial toolchain build (Stage 1)
-  step_binutils_stage1
-  step_gcc_stage1
-  
-  # Step 9 & 10: C Library bootstrap + full glibc
-  step_glibc_headers
-  step_libgcc
-  step_glibc_full
-  
-  # Step 11: Final compiler (Stage 2)
-  step_gcc_stage2
-  
-  # Steps 12-22: Target utilities
-  step_ncurses
-  step_readline
-  step_bash
-  step_coreutils
-  step_inetutils
-  step_sed
-  step_gawk
-  step_m4
-  # step_diffutils
-  step_findutils
-  step_grep
+  run_step "1-init-workspace"   step_init_workspace
+  run_step "2-install-deps"     step_install_deps
+  run_step "3-download"         step_download
+  run_step "4-extract"          step_extract
+  run_step "5-prepare-env"      step_prepare_env
+  run_step "5b-rootfs-template" step_rootfs_template
+  run_step "6-linux-headers"    step_linux_headers
+  run_step "7-binutils-stage1"  step_binutils_stage1
+  run_step "8-gcc-stage1"       step_gcc_stage1
+  run_step "9-glibc-headers"    step_glibc_headers
+  run_step "9b-libgcc"          step_libgcc
+  run_step "10-glibc-full"      step_glibc_full
+  run_step "11-gcc-stage2"      step_gcc_stage2
+  run_step "12-ncurses"         step_ncurses
+  run_step "13-readline"        step_readline
+  run_step "14-bash"            step_bash
+  run_step "15-22-userland"     step_userland_parallel
+  run_step "23-finalize-layout" step_finalize_layout
+  run_step "24-artifacts"       step_create_artifacts
+  run_step "25-build-iso"       step_build_iso
 
-  step_finalize_layout
-  step_create_artifacts
+  print_timings
 
-  step "🎉 MochiLinux Toolchain and Base System Build Complete! 🎉"
-  log "Project Directory: ${PROJECT_DIR}"
-  log "Sysroot is available at: ${SYSROOT}"
-  log "Cross-tools are at: ${TOOLCHAIN_DIR}"
-  log "Artifacts are at: ${ARTIFACTS_DIR}/release"
+  step "🎉 ${DISTRO_NAME} Toolchain, RootFS & Bootable ISO Build Complete! 🎉"
+  log "Project Directory : ${PROJECT_DIR}"
+  log "Sysroot           : ${SYSROOT}"
+  log "Cross-tools       : ${TOOLCHAIN_DIR}"
+  log "Release Artifacts : ${ARTIFACTS_DIR}/release"
 }
 
-# Run main
 main "$@"
