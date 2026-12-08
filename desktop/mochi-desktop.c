@@ -176,7 +176,7 @@ typedef struct {
     double uptime_sec;
     char loadavg[64];
     char cpu_model[128];
-    char kernel_rel[128];
+    char kernel_rel[256];
     char os_pretty[128];
     int fw_files;
     time_t last_refresh;
@@ -848,6 +848,14 @@ static void term_update_winsize(void) {
     }
 }
 
+static void term_write(const char *s, size_t len) {
+    if (term.master_fd >= 0 && len > 0) {
+        if (write(term.master_fd, s, len) < 0) {
+            /* Non-blocking PTY write is best-effort */
+        }
+    }
+}
+
 static void term_spawn(void) {
     for (int r = 0; r < TERM_MAX_ROWS; r++) term_clear_row(r);
     term.cur_r = 0; term.cur_c = 0; term.scroll_off = 0;
@@ -883,14 +891,8 @@ static void term_spawn(void) {
     term.child_pid = pid;
     term_update_winsize();
     /* Run clean prompt + fastfetch automatically inside the desktop terminal */
-    const char *init_cmd = "export PS1='[root@Mochi \\W]# '; clear; fastfetch --logo-type none\n";
-    (void)write(term.master_fd, init_cmd, strlen(init_cmd));
-}
-
-static void term_write(const char *s, size_t len) {
-    if (term.master_fd >= 0 && len > 0) {
-        (void)write(term.master_fd, s, len);
-    }
+    const char *init_cmd = "export PS1='[root@Mochi \\W]# '; clear; fastfetch -l none\n";
+    term_write(init_cmd, strlen(init_cmd));
 }
 
 /* ─── Window Manager Helpers ──────────────────────────────────────────────── */
@@ -1256,7 +1258,7 @@ static void draw_menubar(void) {
 
     unsigned long used_mb = sys_stats.mem_total_kb > sys_stats.mem_avail_kb ?
                             (sys_stats.mem_total_kb - sys_stats.mem_avail_kb) / 1024 : 0;
-    char status[64];
+    char status[96];
     snprintf(status, sizeof(status), "RAM %luM   Search   %s", used_mb, clk);
     int sx = fb_w - (int)strlen(status) * FONT_W - 14;
     draw_text(sx, 7, status, COL_TEXT_MID);
@@ -1788,6 +1790,7 @@ int main(void) {
     fb_w = (int)vinfo.xres;
     fb_h = (int)vinfo.yres;
     fb_size = (size_t)finfo.smem_len;
+    if (fb_size == 0) fb_size = (size_t)finfo.line_length * (size_t)fb_h;
     fb_mem = mmap(NULL, fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
     if (fb_mem == MAP_FAILED) {
         fprintf(stderr, "mochi-desktop: mmap /dev/fb0 failed: %s\n", strerror(errno));
