@@ -891,7 +891,7 @@ static void term_spawn(void) {
     term.child_pid = pid;
     term_update_winsize();
     /* Run clean prompt + fastfetch automatically inside the desktop terminal */
-    const char *init_cmd = "export PS1='[root@Mochi \\W]# '; clear; fastfetch -l none\n";
+    const char *init_cmd = "export PS1='[root@Mochi \\W]# '; printf '\\033[2J\\033[H'; fastfetch -l none\n";
     term_write(init_cmd, strlen(init_cmd));
 }
 
@@ -929,11 +929,11 @@ static void init_windows(void) {
     int tw = (fb_w * 56) / 100; if (tw > 740) tw = 740; if (tw < 460) tw = 460;
     int th = (fb_h * 64) / 100; if (th > 480) th = 480; if (th < 320) th = 320;
 
-    wins[APP_TERMINAL] = (Window){ APP_TERMINAL, "Terminal — bash 5.3", 36, MENUBAR_H + 28, tw, th, 0,0,0,0, true, false, false, 2 };
+    wins[APP_TERMINAL] = (Window){ APP_TERMINAL, "Terminal - bash 5.3", 36, MENUBAR_H + 28, tw, th, 0,0,0,0, true, false, false, 2 };
     wins[APP_SYSTEM]   = (Window){ APP_SYSTEM,   "About MochiOS & System", 36 + tw + 22, MENUBAR_H + 28, fb_w - tw - 94, 390, 0,0,0,0, true, false, false, 1 };
     if (wins[APP_SYSTEM].w < 340) { wins[APP_SYSTEM].x = fb_w - 380; wins[APP_SYSTEM].w = 350; }
-    wins[APP_FILES]    = (Window){ APP_FILES,    "Files — MochiOS", 110, MENUBAR_H + 56, 700, 440, 0,0,0,0, false, false, false, 0 };
-    wins[APP_NOTES]    = (Window){ APP_NOTES,    "Notes — /tmp/mochi-notes.txt", 180, MENUBAR_H + 84, 520, 380, 0,0,0,0, false, false, false, 0 };
+    wins[APP_FILES]    = (Window){ APP_FILES,    "Files - MochiOS", 110, MENUBAR_H + 56, 700, 440, 0,0,0,0, false, false, false, 0 };
+    wins[APP_NOTES]    = (Window){ APP_NOTES,    "Notes - /tmp/mochi-notes.txt", 180, MENUBAR_H + 84, 520, 380, 0,0,0,0, false, false, false, 0 };
     wins[APP_CALC]     = (Window){ APP_CALC,     "Calculator", fb_w / 2 - 140, MENUBAR_H + 96, 280, 356, 0,0,0,0, false, false, false, 0 };
 
     focused_win = APP_TERMINAL;
@@ -1770,20 +1770,36 @@ static void cleanup_all(void) {
     free(blur_tmp);
 }
 
+static int open_real_fb(void) {
+    char path[32];
+    for (int i = 0; i < 4; i++) {
+        snprintf(path, sizeof(path), "/dev/fb%d", i);
+        int fd = open(path, O_RDWR);
+        if (fd < 0) continue;
+        struct fb_fix_screeninfo fi;
+        struct fb_var_screeninfo vi;
+        if (ioctl(fd, FBIOGET_FSCREENINFO, &fi) == 0 &&
+            ioctl(fd, FBIOGET_VSCREENINFO, &vi) == 0) {
+            if (strcmp(fi.id, "Virtual FB") != 0 && vi.xres >= 640 && vi.yres >= 480) {
+                finfo = fi;
+                vinfo = vi;
+                return fd;
+            }
+        }
+        close(fd);
+    }
+    return -1;
+}
+
 /* ─── Main Loop ───────────────────────────────────────────────────────────── */
 int main(void) {
     signal(SIGINT, handle_sig);
     signal(SIGTERM, handle_sig);
     signal(SIGCHLD, SIG_IGN);
 
-    fb_fd = open("/dev/fb0", O_RDWR);
+    fb_fd = open_real_fb();
     if (fb_fd < 0) {
-        fprintf(stderr, "mochi-desktop: cannot open /dev/fb0: %s\n", strerror(errno));
-        return 1;
-    }
-    if (ioctl(fb_fd, FBIOGET_FSCREENINFO, &finfo) != 0 || ioctl(fb_fd, FBIOGET_VSCREENINFO, &vinfo) != 0) {
-        fprintf(stderr, "mochi-desktop: fb ioctl failed\n");
-        close(fb_fd);
+        fprintf(stderr, "mochi-desktop: no real hardware framebuffer found on /dev/fb0..3\n");
         return 1;
     }
 
@@ -1793,7 +1809,7 @@ int main(void) {
     if (fb_size == 0) fb_size = (size_t)finfo.line_length * (size_t)fb_h;
     fb_mem = mmap(NULL, fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
     if (fb_mem == MAP_FAILED) {
-        fprintf(stderr, "mochi-desktop: mmap /dev/fb0 failed: %s\n", strerror(errno));
+        fprintf(stderr, "mochi-desktop: mmap framebuffer failed: %s\n", strerror(errno));
         close(fb_fd);
         return 1;
     }
@@ -1819,7 +1835,7 @@ int main(void) {
     render_frame();
 
     /* Announce ready status on serial/stdout for diagnostics & CI verification */
-    printf("MOCHI_DESKTOP_READY %dx%d@%dbpp\n", fb_w, fb_h, (int)vinfo.bits_per_pixel);
+    printf("MOCHI_DESKTOP_READY %dx%d@%dbpp (%.16s)\n", fb_w, fb_h, (int)vinfo.bits_per_pixel, finfo.id);
     fflush(stdout);
 
     struct pollfd pfds[MAX_INPUT_FDS + 2];

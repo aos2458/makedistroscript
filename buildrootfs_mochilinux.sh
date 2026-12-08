@@ -1227,16 +1227,18 @@ step_build_iso() {
   cat > "${ISO_STAGING}/boot/grub/grub.cfg" << EOF
 insmod all_video
 insmod gfxterm
-set gfxmode=1280x720x32,1024x768x32,auto
-set gfxpayload=keep
+set gfxmode=1280x720x32,1024x768x32,1024x768x24,auto
+set gfxpayload=1280x720x32,1024x768x32,1024x768x24,auto
 set timeout=3
 set default=0
 
 menuentry "${ISO_LABEL} Desktop (Graphical)" {
-    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init video=1280x720-32 console=tty0 console=ttyS0,115200
+    set gfxpayload=1280x720x32,1024x768x32,1024x768x24,auto
+    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init console=tty0 console=ttyS0,115200
 }
 
 menuentry "${ISO_LABEL} Shell Only (Text / Serial)" {
+    set gfxpayload=text
     linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init mochi.nogui=1 console=tty0 console=ttyS0,115200
 }
 EOF
