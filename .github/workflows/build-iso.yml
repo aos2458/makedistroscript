@@ -66,8 +66,9 @@ jobs:
             cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-common \
             ncurses-bin util-linux libelf-dev libssl-dev qemu-system-x86
 
-      - name: Cache downloaded source tarballs
-        uses: actions/cache@v4
+      - name: Restore downloaded source tarballs cache
+        id: cache-distfiles
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ github.workspace }}/work/cache/distfiles
@@ -78,8 +79,9 @@ jobs:
             distfiles-${{ inputs.script }}-
             distfiles-
 
-      - name: Cache ccache
-        uses: actions/cache@v4
+      - name: Restore ccache
+        id: cache-ccache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/work/cache/ccache
           key: ccache-${{ inputs.script }}-${{ github.run_id }}
@@ -138,6 +140,23 @@ jobs:
             ${{ github.workspace }}/work/build/**/*.log
             ${{ github.workspace }}/iso-out/
           retention-days: 3
+
+      - name: Save distfiles cache
+        if: always() && steps.cache-distfiles.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ github.workspace }}/work/cache/distfiles
+            ${{ github.workspace }}/work/downloads
+            ${{ github.workspace }}/work/download
+          key: distfiles-${{ inputs.script }}-${{ hashFiles(inputs.script) }}
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/work/cache/ccache
+          key: ccache-${{ inputs.script }}-${{ github.run_id }}
 
       - name: Upload ISO artifact
         uses: actions/upload-artifact@v4

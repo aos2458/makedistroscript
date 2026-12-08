@@ -6,7 +6,7 @@
 #          sed 4.9, gawk 5.4.0, m4 1.4.21, diffutils 3.12, findutils 4.10.0, grep 3.12
 #          + PID-1 /init + Bootable Hybrid BIOS/UEFI Live ISO
 # =============================================================================
-set -euo pipefail
+set -Eeuo pipefail
 trap 'rc=$?; echo -e "\n${RED:-}[✗]${RESET:-} Build failed at line ${LINENO} (exit ${rc})." >&2; if [[ -n "${BUILD_DIR:-}" && -d "${BUILD_DIR}" ]]; then latest_log="$(find "${BUILD_DIR}" -type f -name "*.log" -printf "%T@ %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)"; if [[ -n "${latest_log:-}" && -f "${latest_log}" ]]; then echo "=== Tail of ${latest_log} ===" >&2; tail -n 60 "${latest_log}" >&2; fi; fi' ERR
 
 # ─── Colors ──────────────────────────────────────────────────────────────────
@@ -638,7 +638,7 @@ step_glibc_full() {
 
   mkdir -p "${BLD}"; cd "${BLD}"
 
-  local GLIBC_CXX=""
+  local GLIBC_CXX="false"
   command -v "${TARGET}-g++" &>/dev/null && GLIBC_CXX="${TARGET}-g++"
 
   CC="${TARGET}-gcc" CXX="${GLIBC_CXX}" AR="${TARGET}-ar" RANLIB="${TARGET}-ranlib" \
@@ -648,7 +648,7 @@ step_glibc_full() {
     --with-headers="${SYSROOT}/usr/include" \
     --enable-kernel=5.4 --enable-shared --enable-stack-protector=strong \
     --disable-nls --disable-werror --disable-profile \
-    libc_cv_slibdir=/lib libc_cv_forced_unwind=yes \
+    libc_cv_slibdir=/lib libc_cv_forced_unwind=yes libc_cv_cxx_link_ok=no \
     >"${BLD}/configure.log" 2>&1
 
   make -j"${JOBS}" >"${BLD}/build.log" 2>&1
