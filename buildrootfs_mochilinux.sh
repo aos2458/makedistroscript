@@ -1068,6 +1068,7 @@ step_build_iso() {
   if [[ "${NEED_KERNEL_BUILD}" == "1" ]]; then
     local KSRC="${SOURCES_DIR}/linux-${VER_LINUX}" KBLD="${BUILD_DIR}/linux-kernel"
     mkdir -p "${KBLD}"
+    make -C "${KSRC}" ARCH="${KERNEL_BUILD_ARCH}" mrproper >"${KBLD}/mrproper.log" 2>&1
     local DEFCONFIG="defconfig"
     [[ "${KERNEL_BUILD_ARCH}" == "i386" ]] && DEFCONFIG="i386_defconfig"
     make -C "${KSRC}" O="${KBLD}" ARCH="${KERNEL_BUILD_ARCH}" CROSS_COMPILE="${TARGET}-" "${DEFCONFIG}" >"${KBLD}/defconfig.log" 2>&1
