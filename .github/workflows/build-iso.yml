@@ -153,7 +153,8 @@ jobs:
             echo "ERROR: /init banner ('Live Environment Ready') not seen in QEMU boot log!" >&2
             exit 1
           fi
-          if ! grep -q "OS:" "${{ github.workspace }}/iso-out/qemu-boot.log" || ! grep -q "CPU:" "${{ github.workspace }}/iso-out/qemu-boot.log"; then
+          CLEAN_LOG="$(sed -r 's/\x1B\[[0-9;?]*[ -/]*[@-~]//g' "${{ github.workspace }}/iso-out/qemu-boot.log")"
+          if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "OS:" || ! printf '%s\n' "${CLEAN_LOG}" | grep -q "CPU:"; then
             echo "ERROR: fastfetch live output ('OS:' / 'CPU:') not seen in QEMU boot log!" >&2
             exit 1
           fi
