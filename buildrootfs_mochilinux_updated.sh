@@ -1468,7 +1468,7 @@ EOF
 
   # 4. Generate hybrid BIOS + UEFI ISO with Rock Ridge permissions & symlinks
   log "Generating ISO via ${GRUB_MKRESCUE} -> ${ISO_ARTIFACT}"
-  "${GRUB_MKRESCUE}" -o "${ISO_ARTIFACT}" "${ISO_STAGING}" -- -volid "${ISO_VOLUME_ID}" -R \
+  "${GRUB_MKRESCUE}" -o "${ISO_ARTIFACT}" "${ISO_STAGING}" -- -volid "${ISO_VOLUME_ID}" \
     >"${BUILD_DIR}/iso-build.log" 2>&1
 
   [[ -s "${ISO_ARTIFACT}" ]] || die "ISO generation produced an empty or missing file: ${ISO_ARTIFACT}"

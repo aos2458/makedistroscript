@@ -988,7 +988,7 @@ menuentry "${DISTRO_NAME} Live (VGA Only)" {
 }
 EOF
 
-  "${GRUB_MKRESCUE}" -o "${ISO_ARTIFACT}" "${ISO_STAGING}" -- -volid "${ISO_VOLUME_ID}" -R \
+  "${GRUB_MKRESCUE}" -o "${ISO_ARTIFACT}" "${ISO_STAGING}" -- -volid "${ISO_VOLUME_ID}" \
     >"${BUILD_DIR}/iso-build.log" 2>&1
 
   [[ -s "${ISO_ARTIFACT}" ]] || die "ISO generation failed: ${ISO_ARTIFACT}"
