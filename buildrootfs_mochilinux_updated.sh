@@ -39,7 +39,12 @@ case "${TARGET_ARCH}" in
 esac
 DISTRO_NAME="${DISTRO_NAME:-MochiLinux}"
 DISTRO_SLUG="${DISTRO_SLUG:-mochilinux}"
-ISO_VOLUME_ID="${ISO_VOLUME_ID:-MOCHILINUX}"
+ISO_NAME="${ISO_NAME:-}"
+if [[ -n "${ISO_NAME}" ]]; then
+  ISO_VOLUME_ID="${ISO_VOLUME_ID:-$(printf '%s' "${ISO_NAME}" | tr '[:lower:]' '[:upper:]' | tr -cs 'A-Z0-9_' '_' | sed 's/^_//;s/_$//' | cut -c1-32)}"
+else
+  ISO_VOLUME_ID="${ISO_VOLUME_ID:-MOCHILINUX}"
+fi
 
 # Build tuning flags (override via environment variables)
 HOST_CFLAGS="${HOST_CFLAGS:--O2 -pipe}"
@@ -150,6 +155,7 @@ VER_M4="1.4.21"
 VER_DIFFUTILS="3.12"
 VER_FINDUTILS="4.10.0"
 VER_GREP="3.12"
+VER_FASTFETCH="2.72.0"
 
 # ─── Rootfs Template & Source Mirrors ────────────────────────────────────────
 ROOTFS_TEMPLATE_URL="${ROOTFS_TEMPLATE_URL:-https://cdn.mochilinux.org/mcrootfs.tar.xz}"
@@ -181,6 +187,7 @@ declare -A URLS=(
   ["diffutils-${VER_DIFFUTILS}.tar.xz"]="${GNU_MIRROR}/diffutils/diffutils-${VER_DIFFUTILS}.tar.xz"
   ["findutils-${VER_FINDUTILS}.tar.xz"]="${GNU_MIRROR}/findutils/findutils-${VER_FINDUTILS}.tar.xz"
   ["grep-${VER_GREP}.tar.xz"]="${GNU_MIRROR}/grep/grep-${VER_GREP}.tar.xz"
+  ["fastfetch-${VER_FASTFETCH}.tar.gz"]="https://github.com/fastfetch-cli/fastfetch/archive/refs/tags/${VER_FASTFETCH}.tar.gz"
 )
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -1234,6 +1241,80 @@ step_userland_parallel() {
 }
 
 # =============================================================================
+#  STEP 22b — Build fastfetch (target)
+# =============================================================================
+step_fastfetch() {
+  step "STEP 22b — Building fastfetch ${VER_FASTFETCH} for target"
+  is_done "fastfetch" && { info "Already done — skipping."; return 0; }
+
+  local SRC="${SOURCES_DIR}/fastfetch-${VER_FASTFETCH}"
+  local BLD="${BUILD_DIR}/fastfetch"
+  [[ -d "${SRC}" ]] || die "fastfetch source not found: ${SRC}"
+
+  rm -rf "${BLD}"
+  mkdir -p "${BLD}"
+
+  log "Configuring fastfetch ${VER_FASTFETCH} via CMake (${TARGET})..."
+  PKG_CONFIG_LIBDIR="${SYSROOT}/usr/lib/pkgconfig" \
+  cmake -S "${SRC}" -B "${BLD}" \
+    -DCMAKE_SYSTEM_NAME=Linux \
+    -DCMAKE_SYSTEM_PROCESSOR="${TARGET_ARCH}" \
+    -DCMAKE_C_COMPILER="${TARGET}-gcc" \
+    -DCMAKE_CXX_COMPILER="${TARGET}-g++" \
+    -DCMAKE_AR="${TOOLCHAIN_DIR}/bin/${TARGET}-ar" \
+    -DCMAKE_RANLIB="${TOOLCHAIN_DIR}/bin/${TARGET}-ranlib" \
+    -DCMAKE_SYSROOT="${SYSROOT}" \
+    -DCMAKE_FIND_ROOT_PATH="${SYSROOT}" \
+    -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+    -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
+    -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+    -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_C_FLAGS="${TARGET_CFLAGS}" \
+    -DCMAKE_CXX_FLAGS="${TARGET_CXXFLAGS}" \
+    -DENABLE_LTO=OFF \
+    -DENABLE_SYSTEM_YYJSON=OFF \
+    -DENABLE_IMAGE_LOGO=OFF \
+    -DENABLE_ZLIB=OFF \
+    -DENABLE_LUA=OFF \
+    -DENABLE_LIBZFS=OFF \
+    -DENABLE_VULKAN=OFF \
+    -DENABLE_WAYLAND=OFF \
+    -DENABLE_XCB_RANDR=OFF \
+    -DENABLE_XRANDR=OFF \
+    -DENABLE_DRM=OFF \
+    -DENABLE_VADRM=OFF \
+    -DENABLE_VAX11=OFF \
+    -DENABLE_VDPAU=OFF \
+    -DENABLE_GIO=OFF \
+    -DENABLE_DCONF=OFF \
+    -DENABLE_EET=OFF \
+    -DENABLE_DBUS=OFF \
+    -DENABLE_SQLITE3=OFF \
+    -DENABLE_RPM=OFF \
+    -DENABLE_EGL=OFF \
+    -DENABLE_GLX=OFF \
+    -DENABLE_OPENCL=OFF \
+    -DENABLE_ELF=OFF \
+    -DENABLE_THREADS=ON \
+    -DBUILD_FLASHFETCH=OFF \
+    -DBUILD_TESTS=OFF \
+    -DSET_TWEAK=OFF \
+    >"${BLD}/configure.log" 2>&1
+
+  log "Building fastfetch (${JOBS} jobs)..."
+  cmake --build "${BLD}" --target fastfetch -j"${JOBS}" >"${BLD}/build.log" 2>&1
+
+  log "Installing fastfetch to ${SYSROOT}..."
+  DESTDIR="${SYSROOT}" cmake --install "${BLD}" >"${BLD}/install.log" 2>&1
+  [[ -x "${SYSROOT}/usr/bin/fastfetch" ]] || die "fastfetch binary missing after install"
+
+  log "fastfetch ${VER_FASTFETCH} complete ✓"
+  mark_done "fastfetch"
+}
+
+# =============================================================================
 #  STEP 23 — Finalize sysroot layout, runtime libs, strip & PID-1 /init
 # =============================================================================
 step_finalize_layout() {
@@ -1337,6 +1418,18 @@ int main(void) {
     print_file("/etc/os-release");
     printf("\n");
     fflush(stdout);
+
+    if (access("/usr/bin/fastfetch", X_OK) == 0) {
+        pid_t ff = fork();
+        if (ff == 0) {
+            char *ff_argv[] = { "/usr/bin/fastfetch", NULL };
+            execv(ff_argv[0], ff_argv);
+            _exit(127);
+        } else if (ff > 0) {
+            int st = 0;
+            waitpid(ff, &st, 0);
+        }
+    }
 
     for (;;) {
         pid_t pid = fork();
@@ -1443,7 +1536,13 @@ step_build_iso() {
   local DATE_TAG
   DATE_TAG="$(date +%Y%m%d)"
   local ISO_STAGING="${BUILD_DIR}/iso-root"
-  local ISO_ARTIFACT="${ARTIFACTS_DIR}/release/${DISTRO_SLUG}-${TARGET}-${DATE_TAG}.iso"
+  local ISO_BASENAME="${DISTRO_SLUG}-${TARGET}-${DATE_TAG}"
+  local ISO_LABEL="${DISTRO_NAME}"
+  if [[ -n "${ISO_NAME}" ]]; then
+    ISO_BASENAME="${ISO_NAME}"
+    ISO_LABEL="${ISO_NAME}"
+  fi
+  local ISO_ARTIFACT="${ARTIFACTS_DIR}/release/${ISO_BASENAME}.iso"
 
   rm -rf "${ISO_STAGING}"
   mkdir -p "${ISO_STAGING}/boot/grub"
@@ -1524,11 +1623,11 @@ step_build_iso() {
 set timeout=3
 set default=0
 
-menuentry "${DISTRO_NAME} Live (VGA + Serial)" {
+menuentry "${ISO_LABEL} Live (VGA + Serial)" {
     linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init console=tty0 console=ttyS0,115200
 }
 
-menuentry "${DISTRO_NAME} Live (VGA Only)" {
+menuentry "${ISO_LABEL} Live (VGA Only)" {
     linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init console=tty0
 }
 EOF
@@ -1575,6 +1674,7 @@ main() {
   run_step "13-readline"        step_readline
   run_step "14-bash"            step_bash
   run_step "15-22-userland"     step_userland_parallel
+  run_step "22b-fastfetch"      step_fastfetch
   run_step "23-finalize-layout" step_finalize_layout
   run_step "24-artifacts"       step_create_artifacts
   run_step "25-build-iso"       step_build_iso

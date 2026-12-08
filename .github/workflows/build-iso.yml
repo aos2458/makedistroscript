@@ -20,6 +20,11 @@ on:
         options:
           - x86_64
           - i686
+      iso_name:
+        description: "Custom ISO base filename (without .iso, optional)"
+        required: false
+        default: ""
+        type: string
       gnu_mirror:
         description: "Primary GNU mirror URL"
         required: false
@@ -108,6 +113,7 @@ jobs:
           ENABLE_LTO: ${{ inputs.enable_lto }}
           BUILD_KERNEL: ${{ inputs.build_kernel }}
           BUILD_ISO: "1"
+          ISO_NAME: ${{ inputs.iso_name }}
           ISO_OUT_DIR: ${{ github.workspace }}/iso-out
         run: |
           mkdir -p "${ISO_OUT_DIR}"
@@ -147,7 +153,11 @@ jobs:
             echo "ERROR: /init banner ('Live Environment Ready') not seen in QEMU boot log!" >&2
             exit 1
           fi
-          echo "${QEMU_BIN} live boot smoke test PASSED ✓"
+          if ! grep -q "OS:" "${{ github.workspace }}/iso-out/qemu-boot.log" || ! grep -q "CPU:" "${{ github.workspace }}/iso-out/qemu-boot.log"; then
+            echo "ERROR: fastfetch live output ('OS:' / 'CPU:') not seen in QEMU boot log!" >&2
+            exit 1
+          fi
+          echo "${QEMU_BIN} live boot + fastfetch smoke test PASSED ✓"
 
       - name: Copy timing summary into artifact output
         if: always()
