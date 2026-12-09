@@ -113,16 +113,25 @@ static int mice_fd = -1;
 static int mouse_x = 400, mouse_y = 300;
 static bool mouse_left = false;
 static bool prev_mouse_left = false;
+static bool mouse_right = false;
+static bool prev_mouse_right = false;
 static bool mod_shift = false, mod_ctrl = false, mod_alt = false, mod_caps = false;
+static int wall_theme = 0;
+static float display_brightness = 1.0f;
 
-/* ─── App / Window Types ──────────────────────────────────────────────────── */
+/* ─── App / Window Types (10 Built-in macOS Starter Apps) ─────────────────── */
 typedef enum {
     APP_TERMINAL = 0,
     APP_FILES    = 1,
     APP_SYSTEM   = 2,
     APP_NOTES    = 3,
     APP_CALC     = 4,
-    APP_COUNT    = 5
+    APP_SETTINGS = 5,
+    APP_MONITOR  = 6,
+    APP_CLOCK    = 7,
+    APP_CALENDAR = 8,
+    APP_SKETCH   = 9,
+    APP_COUNT    = 10
 } AppType;
 
 typedef struct {
@@ -140,7 +149,7 @@ static Window wins[APP_COUNT];
 static int focused_win = -1;
 static int drag_win = -1;
 static int drag_off_x = 0, drag_off_y = 0;
-static bool apple_menu_open = false;
+static int active_menu = -1;      /* -1=none, 0=MochiOS, 1=File, 2=Edit, 3=View, 4=Window */
 static bool spotlight_open = false;
 static char spotlight_query[64] = "";
 static int spotlight_sel = 0;
@@ -922,40 +931,48 @@ static void draw_text(int x, int y, const char *s, uint32_t argb) {
 
 /* ─── Procedural Twilight Sakura Wallpaper ────────────────────────────────── */
 static void render_wallpaper(void) {
+    /* 4 procedural GLSL-parity themes: 0=Twilight Sakura, 1=Midnight Ocean, 2=Aurora Mint, 3=Obsidian Rose */
+    static const float orb1_rgb[4][3] = {
+        {145.0f,  62.0f,  96.0f}, { 38.0f, 118.0f, 178.0f}, { 36.0f, 152.0f, 128.0f}, {152.0f,  42.0f,  86.0f}
+    };
+    static const float orb2_rgb[4][3] = {
+        { 76.0f,  52.0f, 128.0f}, { 32.0f,  72.0f, 148.0f}, { 64.0f,  92.0f, 156.0f}, { 88.0f,  34.0f,  72.0f}
+    };
+    static const float orb3_rgb[4][3] = {
+        { 24.0f,  68.0f,  76.0f}, { 18.0f,  98.0f, 118.0f}, { 98.0f,  58.0f, 126.0f}, { 46.0f,  28.0f,  58.0f}
+    };
+    int th = (wall_theme >= 0 && wall_theme < 4) ? wall_theme : 0;
+    float br = display_brightness;
+
     for (int y = 0; y < fb_h; y++) {
         float ny = (float)y / (float)(fb_h > 1 ? fb_h - 1 : 1);
         for (int x = 0; x < fb_w; x++) {
             float nx = (float)x / (float)(fb_w > 1 ? fb_w - 1 : 1);
-            /* Base dusk silk gradient: midnight indigo -> warm plum -> twilight rose */
-            float r = 18.0f + 34.0f * ny + 18.0f * sinf(nx * 3.14159f) * (1.0f - ny * 0.4f);
-            float g = 14.0f + 19.0f * ny + 12.0f * (1.0f - nx) * ny;
-            float b = 32.0f + 36.0f * (1.0f - ny * 0.5f) + 22.0f * nx * (1.0f - ny);
+            float r = (th == 1 ? 10.0f : (th == 2 ? 12.0f : 18.0f)) + 30.0f * ny + 16.0f * sinf(nx * 3.14159f) * (1.0f - ny * 0.4f);
+            float g = (th == 1 ? 18.0f : (th == 2 ? 22.0f : 14.0f)) + 19.0f * ny + 12.0f * (1.0f - nx) * ny;
+            float b = (th == 1 ? 42.0f : (th == 2 ? 36.0f : 32.0f)) + 36.0f * (1.0f - ny * 0.5f) + 22.0f * nx * (1.0f - ny);
 
-            /* Ambient sakura orb (upper-right) */
             float dx1 = nx - 0.78f, dy1 = ny - 0.26f;
             float d1 = expf(-(dx1 * dx1 * 7.0f + dy1 * dy1 * 12.0f));
-            r += d1 * 145.0f; g += d1 * 62.0f; b += d1 * 96.0f;
+            r += d1 * orb1_rgb[th][0]; g += d1 * orb1_rgb[th][1]; b += d1 * orb1_rgb[th][2];
 
-            /* Soft lavender mist orb (left-center) */
             float dx2 = nx - 0.22f, dy2 = ny - 0.62f;
             float d2 = expf(-(dx2 * dx2 * 6.0f + dy2 * dy2 * 10.0f));
-            r += d2 * 76.0f; g += d2 * 52.0f; b += d2 * 128.0f;
+            r += d2 * orb2_rgb[th][0]; g += d2 * orb2_rgb[th][1]; b += d2 * orb2_rgb[th][2];
 
-            /* Subtle mint horizon glow (bottom-right) */
             float dx3 = nx - 0.68f, dy3 = ny - 0.85f;
             float d3 = expf(-(dx3 * dx3 * 8.0f + dy3 * dy3 * 16.0f));
-            r += d3 * 24.0f; g += d3 * 68.0f; b += d3 * 76.0f;
+            r += d3 * orb3_rgb[th][0]; g += d3 * orb3_rgb[th][1]; b += d3 * orb3_rgb[th][2];
 
-            /* Subtle silk wave ribbon */
             float wave = sinf(nx * 5.2f + ny * 2.1f) * 0.5f + 0.5f;
             float band = expf(-powf((ny - (0.48f + 0.10f * sinf(nx * 4.0f))), 2.0f) * 90.0f);
-            r += band * wave * 44.0f;
+            r += band * wave * 40.0f;
             g += band * wave * 24.0f;
             b += band * wave * 40.0f;
 
-            int ir = (int)r; if (ir > 255) ir = 255; if (ir < 0) ir = 0;
-            int ig = (int)g; if (ig > 255) ig = 255; if (ig < 0) ig = 0;
-            int ib = (int)b; if (ib > 255) ib = 255; if (ib < 0) ib = 0;
+            int ir = (int)(r * br); if (ir > 255) ir = 255; if (ir < 0) ir = 0;
+            int ig = (int)(g * br); if (ig > 255) ig = 255; if (ig < 0) ig = 0;
+            int ib = (int)(b * br); if (ib > 255) ib = 255; if (ib < 0) ib = 0;
             wallpaper[y * fb_w + x] = 0xFF000000u | ((uint32_t)ir << 16) | ((uint32_t)ig << 8) | (uint32_t)ib;
         }
     }
@@ -1228,6 +1245,8 @@ static void fm_load_dir(const char *path) {
     g_dirty = true;
 }
 
+static bool launch_app_bundle_path(const char *bundle_path);
+
 static void fm_open_entry(int idx) {
     if (idx < 0 || idx >= fm_count) return;
     DirEntry *e = &fm_entries[idx];
@@ -1245,6 +1264,7 @@ static void fm_open_entry(int idx) {
     else snprintf(full, sizeof(full), "%s/%s", fm_path, e->name);
 
     if (e->is_dir) {
+        if (launch_app_bundle_path(full)) return;
         fm_load_dir(full);
         return;
     }
@@ -1506,7 +1526,7 @@ static void focus_window(int idx) {
     wins[idx].minimized = false;
     wins[idx].z_order = max_z + 1;
     focused_win = idx;
-    apple_menu_open = false;
+    active_menu = -1;
     g_dirty = true;
 }
 
@@ -1532,9 +1552,14 @@ static void init_windows(void) {
     wins[APP_TERMINAL] = (Window){ APP_TERMINAL, "Terminal - bash 5.3", 36, MENUBAR_H + 28, tw, th, 0,0,0,0, true, false, false, 2 };
     wins[APP_SYSTEM]   = (Window){ APP_SYSTEM,   "About MochiOS & System", 36 + tw + 22, MENUBAR_H + 28, fb_w - tw - 94, 476, 0,0,0,0, true, false, false, 1 };
     if (wins[APP_SYSTEM].w < 340) { wins[APP_SYSTEM].x = fb_w - 380; wins[APP_SYSTEM].w = 350; }
-    wins[APP_FILES]    = (Window){ APP_FILES,    "Files - MochiOS", 110, MENUBAR_H + 56, 700, 440, 0,0,0,0, false, false, false, 0 };
-    wins[APP_NOTES]    = (Window){ APP_NOTES,    "Notes - /tmp/mochi-notes.txt", 180, MENUBAR_H + 84, 520, 380, 0,0,0,0, false, false, false, 0 };
-    wins[APP_CALC]     = (Window){ APP_CALC,     "Calculator", fb_w / 2 - 140, MENUBAR_H + 96, 280, 356, 0,0,0,0, false, false, false, 0 };
+    wins[APP_FILES]    = (Window){ APP_FILES,    "Finder - MochiOS", 96, MENUBAR_H + 46, 820, 460, 0,0,0,0, false, false, false, 0 };
+    wins[APP_NOTES]    = (Window){ APP_NOTES,    "Notes - /tmp/mochi-notes.txt", 180, MENUBAR_H + 80, 540, 390, 0,0,0,0, false, false, false, 0 };
+    wins[APP_CALC]     = (Window){ APP_CALC,     "Calculator", fb_w / 2 - 140, MENUBAR_H + 92, 280, 356, 0,0,0,0, false, false, false, 0 };
+    wins[APP_SETTINGS] = (Window){ APP_SETTINGS, "System Settings", fb_w / 2 - 310, MENUBAR_H + 64, 620, 380, 0,0,0,0, false, false, false, 0 };
+    wins[APP_MONITOR]  = (Window){ APP_MONITOR,  "Activity Monitor", 140, MENUBAR_H + 54, 660, 430, 0,0,0,0, false, false, false, 0 };
+    wins[APP_CLOCK]    = (Window){ APP_CLOCK,    "Clock & Timer", fb_w / 2 - 210, MENUBAR_H + 74, 420, 370, 0,0,0,0, false, false, false, 0 };
+    wins[APP_CALENDAR] = (Window){ APP_CALENDAR, "Calendar", fb_w / 2 - 200, MENUBAR_H + 80, 400, 360, 0,0,0,0, false, false, false, 0 };
+    wins[APP_SKETCH]   = (Window){ APP_SKETCH,   "Sketch - Canvas", fb_w / 2 - 252, MENUBAR_H + 66, 504, 386, 0,0,0,0, false, false, false, 0 };
 
     focused_win = APP_TERMINAL;
     notes_len = (int)strlen(notes_buf);
@@ -1606,6 +1631,13 @@ static void draw_terminal_body(Window *w) {
     reset_clip();
 }
 
+static const char *finder_sb_names[7] = {
+    "Mochi HD", "Applications", "Home", "Shaders", "Fonts", "Firmware", "Temp"
+};
+static const char *finder_sb_paths[7] = {
+    "/", "/Applications", "/root", "/System/Library/Shaders", "/System/Library/Fonts", "/lib/firmware", "/tmp"
+};
+
 static void draw_files_body(Window *w) {
     int bx = w->x + 1, by = w->y + TITLEBAR_H, bw = w->w - 2, bh = w->h - TITLEBAR_H - 1;
     set_clip(bx, by, bw, bh);
@@ -1615,9 +1647,21 @@ static void draw_files_body(Window *w) {
     stroke_rounded_rect(bx + 10, by + 8, bw - 20, 26, 6, COL_BORDER);
     draw_text(bx + 20, by + 13, fm_path, COL_SAKURA);
 
-    /* Quick sidebar shortcuts */
-    int list_x = bx + 10, list_y = by + 42, list_w = (bw * 44) / 100, list_h = bh - 52;
-    fill_rounded_rect(list_x, list_y, list_w, list_h, 8, 0xFF14101Eu);
+    /* macOS Finder Favorites Sidebar */
+    int sb_x = bx + 10, sb_y = by + 42, sb_w = 128, sb_h = bh - 52;
+    fill_rounded_rect(sb_x, sb_y, sb_w, sb_h, 8, 0xCC130F1Cu);
+    stroke_rounded_rect(sb_x, sb_y, sb_w, sb_h, 8, 0x34FFFFFFu);
+    draw_text(sb_x + 10, sb_y + 8, "Favorites", COL_TEXT_DIM);
+    for (int i = 0; i < 7; i++) {
+        int ry = sb_y + 30 + i * 26;
+        bool cur = (strcmp(fm_path, finder_sb_paths[i]) == 0);
+        if (cur) fill_rounded_rect(sb_x + 6, ry, sb_w - 12, 22, 5, 0x55F9A8C9u);
+        draw_text(sb_x + 12, ry + 3, finder_sb_names[i], cur ? COL_TEXT_HI : COL_TEXT_MID);
+    }
+
+    /* Directory listing pane */
+    int list_x = sb_x + sb_w + 10, list_y = sb_y, list_w = ((bw - sb_w - 30) * 44) / 100, list_h = sb_h;
+    fill_rounded_rect(list_x, list_y, list_w, list_h, 8, 0xCC14101Eu);
     stroke_rounded_rect(list_x, list_y, list_w, list_h, 8, 0x40FFFFFFu);
 
     int row_h = 22;
@@ -1632,21 +1676,21 @@ static void draw_files_body(Window *w) {
         }
         uint32_t col = e->is_dir ? COL_LAVENDER : (e->is_link ? COL_MINT : COL_TEXT_HI);
         char label[64];
-        snprintf(label, sizeof(label), "%s %.28s", e->is_dir ? "[D]" : "   ", e->name);
+        snprintf(label, sizeof(label), "%s %.26s", e->is_dir ? "[D]" : "   ", e->name);
         draw_text(list_x + 10, ry + 3, label, col);
         if (!e->is_dir && e->size > 0) {
             char sz[24];
             if (e->size >= 1048576) snprintf(sz, sizeof(sz), "%.1fM", (double)e->size / 1048576.0);
             else if (e->size >= 1024) snprintf(sz, sizeof(sz), "%.1fK", (double)e->size / 1024.0);
             else snprintf(sz, sizeof(sz), "%ldB", (long)e->size);
-            draw_text(list_x + list_w - 64, ry + 3, sz, COL_TEXT_DIM);
+            draw_text(list_x + list_w - 58, ry + 3, sz, COL_TEXT_DIM);
         }
     }
 
     /* Right preview pane */
-    int pv_x = list_x + list_w + 10, pv_y = list_y, pv_w = bw - list_w - 30, pv_h = list_h;
+    int pv_x = list_x + list_w + 10, pv_y = list_y, pv_w = bw - sb_w - list_w - 40, pv_h = list_h;
     set_clip(bx, by, bw, bh);
-    fill_rounded_rect(pv_x, pv_y, pv_w, pv_h, 8, 0xFF14101Eu);
+    fill_rounded_rect(pv_x, pv_y, pv_w, pv_h, 8, 0xCC14101Eu);
     stroke_rounded_rect(pv_x, pv_y, pv_w, pv_h, 8, 0x40FFFFFFu);
     set_clip(pv_x + 10, pv_y + 8, pv_w - 20, pv_h - 16);
     if (fm_preview_name[0]) {
@@ -1656,10 +1700,10 @@ static void draw_files_body(Window *w) {
     } else {
         draw_text(pv_x + 12, pv_y + 16, "Click a folder to open", COL_TEXT_DIM);
         draw_text(pv_x + 12, pv_y + 36, "or a file to preview.", COL_TEXT_DIM);
-        draw_text(pv_x + 12, pv_y + 68, "Quick Paths:", COL_SAKURA);
-        draw_text(pv_x + 12, pv_y + 92, " /etc/os-release", COL_MINT);
-        draw_text(pv_x + 12, pv_y + 112, " /lib/firmware", COL_MINT);
-        draw_text(pv_x + 12, pv_y + 132, " /usr/bin", COL_MINT);
+        draw_text(pv_x + 12, pv_y + 68, "Quick Sidebar:", COL_SAKURA);
+        draw_text(pv_x + 12, pv_y + 92, " /Applications", COL_MINT);
+        draw_text(pv_x + 12, pv_y + 112, " /System/Library/Shaders", COL_MINT);
+        draw_text(pv_x + 12, pv_y + 132, " /System/Library/Fonts", COL_MINT);
     }
     reset_clip();
 }
@@ -1832,6 +1876,21 @@ static void draw_calc_body(Window *w) {
     reset_clip();
 }
 
+#include "apps_macos.h"
+
+static bool strcasestr_simple(const char *hay, const char *needle) {
+    if (!needle || !*needle) return true;
+    size_t nl = strlen(needle);
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < nl && hay[i] && tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nl) return true;
+    }
+    return false;
+}
+
+#include "macos_shell.h"
+
 static void draw_window(int idx) {
     Window *w = &wins[idx];
     if (!w->open || w->minimized) return;
@@ -1855,11 +1914,25 @@ static void draw_window(int idx) {
         case APP_SYSTEM:   draw_system_body(w);   break;
         case APP_NOTES:    draw_notes_body(w);    break;
         case APP_CALC:     draw_calc_body(w);     break;
+        case APP_SETTINGS: draw_settings_body(w); break;
+        case APP_MONITOR:  draw_monitor_body(w);  break;
+        case APP_CLOCK:    draw_clock_body(w);    break;
+        case APP_CALENDAR: draw_calendar_body(w); break;
+        case APP_SKETCH:   draw_sketch_body(w);   break;
         default: break;
     }
 
-    /* Outer subtle border */
+    /* Outer subtle border + bottom-right resize grip */
     stroke_rounded_rect(w->x, w->y, w->w, w->h, 12, (focused_win == idx) ? 0x62F9A8C9u : 0x34FFFFFFu);
+    if (!w->maximized) {
+        for (int g = 0; g < 3; g++) {
+            int gx0 = w->x + w->w - 13 + g * 4;
+            int gy0 = w->y + w->h - 4;
+            int gx1 = w->x + w->w - 4;
+            int gy1 = w->y + w->h - 13 + g * 4;
+            draw_line_bresenham(gx0, gy0, gx1, gy1, 0x55FFDCEBu);
+        }
+    }
 
     /* Traffic-light buttons */
     int ty = w->y + TITLEBAR_H / 2;
@@ -1876,20 +1949,29 @@ static void draw_window(int idx) {
     reset_clip();
 }
 
-/* ─── Top Menu Bar & Floating Dock ────────────────────────────────────────── */
+/* ─── Top Menu Bar & Floating Dock (macOS-style) ──────────────────────────── */
 static void draw_menubar(void) {
     fill_frosted_rect(0, 0, fb_w, MENUBAR_H, 0, 0xB8181224u);
 
-    /* Left: Mochi emblem + MochiOS */
+    /* Left: Mochi emblem + MochiOS + Active App + File/Edit/View/Window menus */
+    if (active_menu == 0) fill_rounded_rect(6, 3, 92, 24, 6, 0x55F9A8C9u);
     draw_circle(16, 15, 6, COL_SAKURA);
     draw_text(28, 7, "MochiOS", COL_TEXT_HI);
 
-    const char *active_name = (focused_win >= 0 && wins[focused_win].open) ? wins[focused_win].title : "Desktop";
-    char short_title[32];
-    snprintf(short_title, sizeof(short_title), "%.24s", active_name);
-    draw_text(104, 7, short_title, COL_SAKURA);
+    const char *active_name = (focused_win >= 0 && wins[focused_win].open)
+        ? starter_apps[focused_win].name : "Desktop";
+    set_clip(104, 0, 156, MENUBAR_H);
+    draw_text(106, 7, active_name, COL_SAKURA);
+    reset_clip();
 
-    /* Right: Live RAM + Search + Clock */
+    for (int m = 1; m < 5; m++) {
+        if (active_menu == m) {
+            fill_rounded_rect(top_menus[m].x0 - 4, 3, top_menus[m].x1 - top_menus[m].x0 + 6, 24, 6, 0x55F9A8C9u);
+        }
+        draw_text(top_menus[m].x0, 7, top_menus[m].label, COL_TEXT_HI);
+    }
+
+    /* Right: Live RAM + Search + Control Center + Live Clock */
     time_t now = time(NULL);
     struct tm *tm_now = localtime(&now);
     char clk[32];
@@ -1898,44 +1980,46 @@ static void draw_menubar(void) {
 
     unsigned long used_mb = sys_stats.mem_total_kb > sys_stats.mem_avail_kb ?
                             (sys_stats.mem_total_kb - sys_stats.mem_avail_kb) / 1024 : 0;
-    char status[96];
-    snprintf(status, sizeof(status), "RAM %luM   Search   %s", used_mb, clk);
-    int sx = fb_w - ui_text_width(status) - 14;
-    draw_text(sx, 7, status, COL_TEXT_MID);
+    char ram_str[32];
+    snprintf(ram_str, sizeof(ram_str), "RAM %luM", used_mb);
 
-    /* Dropdown MochiOS menu */
-    if (apple_menu_open) {
-        int mx = 8, my = MENUBAR_H + 4, mw = 210, mh = 186;
-        draw_shadow(mx, my, mw, mh, 10, 8);
-        fill_frosted_rect(mx, my, mw, mh, 10, 0xE61F182Cu);
-        const char *items[7] = {
-            "About MochiOS",
-            "Open Terminal",
-            "Browse Files",
-            "Notes",
-            "Calculator",
-            "Exit to Text Shell",
-            "Reboot System"
-        };
-        for (int i = 0; i < 7; i++) {
-            int iy = my + 8 + i * 24;
-            if (mouse_x >= mx + 6 && mouse_x < mx + mw - 6 && mouse_y >= iy && mouse_y < iy + 22) {
-                fill_rounded_rect(mx + 6, iy, mw - 12, 22, 5, 0x77F9A8C9u);
-            }
-            draw_text(mx + 16, iy + 3, items[i], (i >= 5) ? COL_SAKURA : COL_TEXT_HI);
-        }
-    }
+    int x_ram, x_sr, x_cc, x_clk;
+    get_menubar_right_layout(clk, ram_str, &x_ram, &x_sr, &x_cc, &x_clk);
+
+    draw_text(x_ram, 7, ram_str, COL_TEXT_DIM);
+    if (spotlight_open) fill_rounded_rect(x_sr - 6, 3, ui_text_width("Search") + 12, 24, 6, 0x55F9A8C9u);
+    draw_text(x_sr, 7, "Search", COL_TEXT_MID);
+    if (control_center_open) fill_rounded_rect(x_cc - 6, 3, ui_text_width("Control") + 12, 24, 6, 0x55F9A8C9u);
+    draw_text(x_cc, 7, "Control", COL_MINT);
+    draw_text(x_clk, 7, clk, COL_TEXT_HI);
+
+    draw_active_menu_dropdown();
 }
 
-static const char *dock_labels[6] = { "Terminal", "Files", "System", "Notes", "Calc", "Search" };
-static const char *dock_glyphs[6] = { ">_", "[]", "Hz", "Aa", "+=", "??" };
-static const uint32_t dock_colors[6] = {
-    0xFF282038u, 0xFF4769A6u, 0xFF2C7A7Bu, 0xFF8C6D3Fu, 0xFF8B3E62u, 0xFF3E3554u
+#define DOCK_ITEMS 11
+typedef struct {
+    int app_idx; /* -1 = Launchpad, -2 = Spotlight, >=0 = AppType */
+    const char *label;
+    const char *glyph;
+    uint32_t color;
+} DockSlot;
+
+static const DockSlot dock_slots[DOCK_ITEMS] = {
+    { -1,           "Launchpad", "::", 0xFF6B3E78u },
+    { APP_FILES,    "Finder",    "[]", 0xFF446BA8u },
+    { APP_TERMINAL, "Terminal",  ">_", 0xFF2B223Eu },
+    { APP_SETTINGS, "Settings",  "{}", 0xFF524B72u },
+    { APP_MONITOR,  "Monitor",   "Hz", 0xFF287A78u },
+    { APP_NOTES,    "Notes",     "Aa", 0xFF9E7B3Cu },
+    { APP_CALC,     "Calc",      "+=", 0xFF8E3F62u },
+    { APP_CLOCK,    "Clock",     "()", 0xFF3E5A8Cu },
+    { APP_CALENDAR, "Calendar",  "31", 0xFF9C4652u },
+    { APP_SKETCH,   "Sketch",    "//", 0xFF6B489Cu },
+    { -2,           "Spotlight", "??", 0xFF3E3554u }
 };
 
 static void get_dock_rect(int *dx, int *dy, int *dw, int *dh) {
-    int count = 6;
-    *dw = count * 56 + 24;
+    *dw = DOCK_ITEMS * 50 + 20;
     *dh = DOCK_H;
     *dx = (fb_w - *dw) / 2;
     *dy = fb_h - DOCK_H - DOCK_MARGIN_B;
@@ -1947,52 +2031,73 @@ static void draw_dock(void) {
     draw_shadow(dx, dy, dw, dh, 18, 10);
     fill_frosted_rect(dx, dy, dw, dh, 18, 0xC820192Eu);
 
-    for (int i = 0; i < 6; i++) {
-        int ix = dx + 14 + i * 56;
-        int iy = dy + 8;
-        bool hover = (mouse_x >= ix && mouse_x < ix + 44 && mouse_y >= iy && mouse_y < iy + 44);
-        int lift = hover ? -5 : 0;
+    for (int i = 0; i < DOCK_ITEMS; i++) {
+        int ix = dx + 12 + i * 50;
+        int iy = dy + 9;
+        bool hover = (mouse_x >= ix && mouse_x < ix + 42 && mouse_y >= iy && mouse_y < iy + 42);
+        int lift = hover ? -6 : 0;
 
-        fill_rounded_rect(ix, iy + lift, 44, 44, 11, dock_colors[i]);
-        stroke_rounded_rect(ix, iy + lift, 44, 44, 11, hover ? COL_SAKURA : 0x50FFFFFFu);
-        int gw = ui_text_width(dock_glyphs[i]);
-        draw_text(ix + (44 - gw) / 2, iy + lift + 14, dock_glyphs[i], COL_TEXT_HI);
+        fill_rounded_rect(ix, iy + lift, 42, 42, 11, dock_slots[i].color);
+        stroke_rounded_rect(ix, iy + lift, 42, 42, 11, hover ? COL_SAKURA : 0x50FFFFFFu);
+        int gw = ui_text_width(dock_slots[i].glyph);
+        draw_text(ix + (42 - gw) / 2, iy + lift + 13, dock_slots[i].glyph, COL_TEXT_HI);
 
-        if (i < APP_COUNT && wins[i].open) {
-            draw_circle(ix + 22, dy + dh - 5, 2, (focused_win == i) ? COL_SAKURA : COL_TEXT_MID);
+        int aidx = dock_slots[i].app_idx;
+        if (aidx >= 0 && aidx < APP_COUNT && wins[aidx].open) {
+            draw_circle(ix + 21, dy + dh - 5, 2, (focused_win == aidx) ? COL_SAKURA : COL_TEXT_MID);
         }
         if (hover) {
-            int lw = ui_text_width(dock_labels[i]) + 16;
-            int lx = ix + 22 - lw / 2;
+            int lw = ui_text_width(dock_slots[i].label) + 16;
+            int lx = ix + 21 - lw / 2;
             fill_rounded_rect(lx, dy - 28, lw, 22, 6, 0xE61A1426u);
             stroke_rounded_rect(lx, dy - 28, lw, 22, 6, 0x44FFDCEBu);
-            draw_text(lx + 8, dy - 25, dock_labels[i], COL_TEXT_HI);
+            draw_text(lx + 8, dy - 25, dock_slots[i].label, COL_TEXT_HI);
         }
     }
 }
 
-/* ─── Spotlight Overlay ───────────────────────────────────────────────────── */
+/* ─── Spotlight Overlay (All 10 Starter Apps + macOS System Actions) ──────── */
 static const char *spot_items[] = {
     "Terminal (bash 5.3)",
-    "Files (Filesystem Browser)",
+    "Finder (Filesystem Browser)",
     "About MochiOS & System",
     "Notes Scratchpad",
     "Calculator",
+    "System Settings",
+    "Activity Monitor (/proc)",
+    "Clock & Stopwatch",
+    "Calendar",
+    "Sketch (Paint Canvas)",
+    "Launchpad (Application Starter)",
+    "Mission Control (Window Overview)",
+    "Control Center",
     "Run fastfetch in Terminal",
+    "Lock Screen",
     "Exit to Text Shell",
-    "Reboot MochiOS"
+    "Reboot MochiOS",
+    "Shut Down"
 };
-#define SPOT_COUNT 8
+#define SPOT_COUNT 18
 
-static bool strcasestr_simple(const char *hay, const char *needle) {
-    if (!needle || !*needle) return true;
-    size_t nl = strlen(needle);
-    for (; *hay; hay++) {
-        size_t i = 0;
-        while (i < nl && hay[i] && tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i])) i++;
-        if (i == nl) return true;
+static const char *spotlight_entry_label(int id) {
+    if (id >= 0 && id < SPOT_COUNT) return spot_items[id];
+    int cidx = id - SPOT_COUNT;
+    if (cidx >= 0 && cidx < custom_app_count) return custom_apps[cidx].name;
+    return NULL;
+}
+
+static int spotlight_total_count(void) {
+    return SPOT_COUNT + custom_app_count;
+}
+
+static int spotlight_match_count(void) {
+    int total = spotlight_total_count();
+    int shown = 0;
+    for (int i = 0; i < total && shown < 8; i++) {
+        const char *lbl = spotlight_entry_label(i);
+        if (lbl && strcasestr_simple(lbl, spotlight_query)) shown++;
     }
-    return false;
+    return shown;
 }
 
 static void execute_spotlight_item(int id) {
@@ -2000,17 +2105,29 @@ static void execute_spotlight_item(int id) {
     spotlight_query[0] = '\0';
     spotlight_sel = 0;
     if (id >= 0 && id < APP_COUNT) {
-        focus_window(id);
-    } else if (id == 5) {
+        launch_starter_app((AppType)id);
+    } else if (id == 10) {
+        close_all_overlays(); scan_application_bundles(); launchpad_open = true;
+    } else if (id == 11) {
+        close_all_overlays(); mission_control_open = true;
+    } else if (id == 12) {
+        close_all_overlays(); control_center_open = true;
+    } else if (id == 13) {
         focus_window(APP_TERMINAL);
         term_write("fastfetch\n", 10);
-    } else if (id == 6) {
+    } else if (id == 14) {
+        close_all_overlays(); lock_screen_open = true;
+    } else if (id == 15) {
         g_running = 0;
-    } else if (id == 7) {
-        sync();
-        reboot(RB_AUTOBOOT);
+    } else if (id == 16) {
+        sync(); reboot(RB_AUTOBOOT);
+    } else if (id == 17) {
+        sync(); reboot(RB_POWER_OFF);
+    } else if (id >= SPOT_COUNT && (id - SPOT_COUNT) < custom_app_count) {
+        CustomAppEntry *ca = &custom_apps[id - SPOT_COUNT];
+        launch_exec_in_terminal(ca->exec_path, ca->name);
     }
-    g_dirty = true;
+    mark_dirty_full();
 }
 
 static void draw_spotlight(void) {
@@ -2025,12 +2142,17 @@ static void draw_spotlight(void) {
     if (spotlight_query[0]) draw_text(sx + 24, sy + 24, spotlight_query, COL_TEXT_HI);
     else draw_text(sx + 24, sy + 24, "Spotlight Search (type app name...)", COL_TEXT_DIM);
 
+    int total = spotlight_total_count();
     int shown = 0;
-    for (int i = 0; i < SPOT_COUNT && shown < 8; i++) {
-        if (!strcasestr_simple(spot_items[i], spotlight_query)) continue;
+    for (int i = 0; i < total && shown < 8; i++) {
+        const char *lbl = spotlight_entry_label(i);
+        if (!lbl || !strcasestr_simple(lbl, spotlight_query)) continue;
         int ry = sy + 62 + shown * 26;
         if (shown == spotlight_sel) fill_rounded_rect(sx + 14, ry, sw - 28, 24, 6, 0x66F9A8C9u);
-        draw_text(sx + 24, ry + 4, spot_items[i], COL_TEXT_HI);
+        draw_text(sx + 24, ry + 4, lbl, COL_TEXT_HI);
+        if (i >= SPOT_COUNT) {
+            draw_text(sx + sw - 110, ry + 4, ".app bundle", COL_MINT);
+        }
         shown++;
     }
 }
@@ -2081,22 +2203,24 @@ static inline bool rect_intersects(int ax0, int ay0, int ax1, int ay1,
 }
 
 static int hover_dock_idx(int mx, int my) {
+    if (lock_screen_open || launchpad_open || mission_control_open) return -1;
     int dx, dy, dw, dh;
     get_dock_rect(&dx, &dy, &dw, &dh);
-    if (my < dy + 8 || my >= dy + 52) return -1;
-    for (int i = 0; i < 6; i++) {
-        int ix = dx + 14 + i * 56;
-        if (mx >= ix && mx < ix + 44) return i;
+    if (my < dy + 9 || my >= dy + 51) return -1;
+    for (int i = 0; i < DOCK_ITEMS; i++) {
+        int ix = dx + 12 + i * 50;
+        if (mx >= ix && mx < ix + 42) return i;
     }
     return -1;
 }
 
 static int hover_menu_idx(int mx, int my) {
-    if (!apple_menu_open) return -1;
-    int rx = 8, ry = MENUBAR_H + 4, rw = 210, rh = 186;
-    if (mx < rx + 6 || mx >= rx + rw - 6 || my < ry + 8 || my >= ry + rh) return -1;
-    int idx = (my - (ry + 8)) / 24;
-    return (idx >= 0 && idx < 7) ? idx : -1;
+    if (active_menu < 0 || active_menu >= 5) return -1;
+    int rx, ry, rw, rh;
+    get_menu_dropdown_rect(active_menu, &rx, &ry, &rw, &rh);
+    if (mx < rx + 6 || mx >= rx + rw - 6 || my < ry + 7 || my >= ry + rh - 7) return -1;
+    int idx = (my - (ry + 7)) / 24;
+    return (idx >= 0 && idx < top_menus[active_menu].count) ? idx : -1;
 }
 
 /* ─── Dirty-Rect Composited Render ────────────────────────────────────────── */
@@ -2111,45 +2235,76 @@ static void render_dirty(void) {
     scissor_x0 = rx0; scissor_y0 = ry0; scissor_x1 = rx1; scissor_y1 = ry1;
     reset_clip();
 
-    /* Restore wallpaper only inside the dirty rectangle */
-    size_t row_bytes = (size_t)(rx1 - rx0) * sizeof(uint32_t);
-    for (int y = ry0; y < ry1; y++) {
-        memcpy(&backbuf[y * fb_w + rx0], &wallpaper[y * fb_w + rx0], row_bytes);
-    }
+    if (lock_screen_open) {
+        draw_lock_screen();
+        draw_toast();
+    } else if (launchpad_open) {
+        draw_launchpad();
+        draw_menubar();
+        draw_toast();
+    } else {
+        /* Restore wallpaper only inside the dirty rectangle */
+        size_t row_bytes = (size_t)(rx1 - rx0) * sizeof(uint32_t);
+        for (int y = ry0; y < ry1; y++) {
+            memcpy(&backbuf[y * fb_w + rx0], &wallpaper[y * fb_w + rx0], row_bytes);
+        }
 
-    /* Sort open windows by z_order ascending, skipping non-intersecting windows */
-    int order[APP_COUNT];
-    for (int i = 0; i < APP_COUNT; i++) order[i] = i;
-    for (int i = 0; i < APP_COUNT; i++) {
-        for (int j = i + 1; j < APP_COUNT; j++) {
-            if (wins[order[j]].z_order < wins[order[i]].z_order) {
-                int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+        /* Sort open windows by z_order ascending, skipping non-intersecting windows */
+        int order[APP_COUNT];
+        for (int i = 0; i < APP_COUNT; i++) order[i] = i;
+        for (int i = 0; i < APP_COUNT; i++) {
+            for (int j = i + 1; j < APP_COUNT; j++) {
+                if (wins[order[j]].z_order < wins[order[i]].z_order) {
+                    int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+                }
             }
         }
-    }
-    for (int i = 0; i < APP_COUNT; i++) {
-        Window *w = &wins[order[i]];
-        if (!w->open || w->minimized) continue;
-        if (rect_intersects(w->x - 14, w->y - 6, w->x + w->w + 14, w->y + w->h + 18, rx0, ry0, rx1, ry1)) {
-            draw_window(order[i]);
+        for (int i = 0; i < APP_COUNT; i++) {
+            Window *w = &wins[order[i]];
+            if (!w->open || w->minimized) continue;
+            if (rect_intersects(w->x - 14, w->y - 6, w->x + w->w + 14, w->y + w->h + 18, rx0, ry0, rx1, ry1)) {
+                draw_window(order[i]);
+            }
         }
-    }
 
-    int dx, dy, dw, dh;
-    get_dock_rect(&dx, &dy, &dw, &dh);
-    if (rect_intersects(dx - 64, dy - 36, dx + dw + 64, fb_h, rx0, ry0, rx1, ry1)) {
-        draw_dock();
-    }
-
-    if (rect_intersects(0, 0, fb_w, apple_menu_open ? (MENUBAR_H + 200) : MENUBAR_H, rx0, ry0, rx1, ry1)) {
-        draw_menubar();
-    }
-
-    if (spotlight_open) {
-        int sw = 460, sh = 290, sx = (fb_w - sw) / 2, sy = MENUBAR_H + 84;
-        if (rect_intersects(sx - 18, sy - 10, sx + sw + 18, sy + sh + 22, rx0, ry0, rx1, ry1)) {
-            draw_spotlight();
+        int dx, dy, dw, dh;
+        get_dock_rect(&dx, &dy, &dw, &dh);
+        if (rect_intersects(dx - 64, dy - 36, dx + dw + 64, fb_h, rx0, ry0, rx1, ry1)) {
+            draw_dock();
         }
+
+        if (mission_control_open) {
+            draw_mission_control();
+        }
+
+        if (rect_intersects(0, 0, fb_w, (active_menu >= 0) ? (MENUBAR_H + 230) : MENUBAR_H, rx0, ry0, rx1, ry1)) {
+            draw_menubar();
+        }
+
+        if (control_center_open) {
+            int cw = 324, ch = 356;
+            int cx = fb_w - cw - 12, cy = MENUBAR_H + 8;
+            if (rect_intersects(cx - 16, cy - 8, cx + cw + 16, cy + ch + 20, rx0, ry0, rx1, ry1)) {
+                draw_control_center();
+            }
+        }
+
+        if (spotlight_open) {
+            int sw = 460, sh = 290, sx = (fb_w - sw) / 2, sy = MENUBAR_H + 84;
+            if (rect_intersects(sx - 18, sy - 10, sx + sw + 18, sy + sh + 22, rx0, ry0, rx1, ry1)) {
+                draw_spotlight();
+            }
+        }
+
+        if (switcher_open) {
+            draw_app_switcher();
+        }
+
+        if (ctx_menu_open) {
+            draw_context_menu();
+        }
+
+        draw_toast();
     }
 
     /* Restore old cursor unless 100% covered by dirty rect, blit dirty rect, then paint cursor */
@@ -2183,35 +2338,123 @@ static int hit_top_window(int x, int y) {
 }
 
 static void handle_mouse_down(int x, int y) {
-    /* 1. Apple/MochiOS dropdown menu */
-    if (apple_menu_open) {
-        int mx = 8, my = MENUBAR_H + 4, mw = 210, mh = 186;
-        if (x >= mx && x < mx + mw && y >= my && y < my + mh) {
-            int idx = (y - (my + 8)) / 24;
-            apple_menu_open = false;
-            if (idx == 0) focus_window(APP_SYSTEM);
-            else if (idx == 1) focus_window(APP_TERMINAL);
-            else if (idx == 2) focus_window(APP_FILES);
-            else if (idx == 3) focus_window(APP_NOTES);
-            else if (idx == 4) focus_window(APP_CALC);
-            else if (idx == 5) g_running = 0;
-            else if (idx == 6) { sync(); reboot(RB_AUTOBOOT); }
-            g_dirty = true;
-            return;
-        }
-        apple_menu_open = false;
-        g_dirty = true;
+    /* 0. Lock screen: any click unlocks */
+    if (lock_screen_open) {
+        lock_screen_open = false;
+        show_toast("Unlocked MochiOS");
+        mark_dirty_full();
+        return;
     }
 
-    /* 2. Spotlight overlay */
+    /* 0b. App Switcher HUD */
+    if (switcher_open) {
+        switcher_commit();
+        return;
+    }
+
+    /* 0c. Desktop right-click context menu */
+    if (ctx_menu_open) {
+        if (handle_context_menu_click(x, y)) return;
+    }
+
+    /* 1. Active top menu dropdown */
+    if (active_menu >= 0 && active_menu < 5) {
+        int mx, my, mw, mh;
+        get_menu_dropdown_rect(active_menu, &mx, &my, &mw, &mh);
+        if (x >= mx && x < mx + mw && y >= my && y < my + mh) {
+            int idx = (y - (my + 7)) / 24;
+            if (idx >= 0 && idx < top_menus[active_menu].count) {
+                execute_top_menu_item(active_menu, idx);
+                return;
+            }
+        }
+        if (y >= MENUBAR_H) {
+            active_menu = -1;
+            mark_dirty_full();
+        }
+    }
+
+    /* 2. Top menu bar (always accessible, even over Launchpad / Mission Control) */
+    if (y < MENUBAR_H) {
+        for (int m = 0; m < 5; m++) {
+            if (x >= top_menus[m].x0 - 4 && x < top_menus[m].x1 + 4) {
+                int next = (active_menu == m) ? -1 : m;
+                close_all_overlays();
+                active_menu = next;
+                mark_dirty_full();
+                return;
+            }
+        }
+
+        time_t now = time(NULL);
+        struct tm *tm_now = localtime(&now);
+        char clk[32];
+        if (tm_now) strftime(clk, sizeof(clk), "%H:%M:%S", tm_now);
+        else snprintf(clk, sizeof(clk), "--:--");
+        unsigned long used_mb = sys_stats.mem_total_kb > sys_stats.mem_avail_kb ?
+                                (sys_stats.mem_total_kb - sys_stats.mem_avail_kb) / 1024 : 0;
+        char ram_str[32];
+        snprintf(ram_str, sizeof(ram_str), "RAM %luM", used_mb);
+        int x_ram, x_sr, x_cc, x_clk;
+        get_menubar_right_layout(clk, ram_str, &x_ram, &x_sr, &x_cc, &x_clk);
+
+        if (x >= x_clk - 6) {
+            launch_starter_app(APP_CLOCK);
+            return;
+        }
+        if (x >= x_cc - 6 && x < x_clk - 6) {
+            bool was = control_center_open;
+            close_all_overlays();
+            control_center_open = !was;
+            mark_dirty_full();
+            return;
+        }
+        if (x >= x_sr - 6 && x < x_cc - 6) {
+            bool was = spotlight_open;
+            close_all_overlays();
+            spotlight_open = !was;
+            spotlight_sel = 0;
+            if (spotlight_open) scan_application_bundles();
+            mark_dirty_full();
+            return;
+        }
+        if (x >= x_ram - 6 && x < x_sr - 6) {
+            launch_starter_app(APP_MONITOR);
+            return;
+        }
+        active_menu = -1;
+        mark_dirty_full();
+        return;
+    }
+
+    /* 3. Launchpad full-screen application starter */
+    if (launchpad_open) {
+        handle_launchpad_click(x, y);
+        return;
+    }
+
+    /* 4. Mission Control window overview */
+    if (mission_control_open) {
+        handle_mission_control_click(x, y);
+        return;
+    }
+
+    /* 5. Control Center floating panel */
+    if (control_center_open) {
+        if (handle_control_center_click(x, y)) return;
+    }
+
+    /* 6. Spotlight overlay */
     if (spotlight_open) {
         int sw = 460, sh = 290, sx = (fb_w - sw) / 2, sy = MENUBAR_H + 84;
         if (x >= sx && x < sx + sw && y >= sy && y < sy + sh) {
             if (y >= sy + 62) {
                 int row = (y - (sy + 62)) / 26;
                 int shown = 0;
-                for (int i = 0; i < SPOT_COUNT; i++) {
-                    if (!strcasestr_simple(spot_items[i], spotlight_query)) continue;
+                int total = spotlight_total_count();
+                for (int i = 0; i < total && shown < 8; i++) {
+                    const char *lbl = spotlight_entry_label(i);
+                    if (!lbl || !strcasestr_simple(lbl, spotlight_query)) continue;
                     if (shown == row) { execute_spotlight_item(i); return; }
                     shown++;
                 }
@@ -2219,44 +2462,65 @@ static void handle_mouse_down(int x, int y) {
             return;
         }
         spotlight_open = false;
-        g_dirty = true;
+        mark_dirty_full();
     }
 
-    /* 3. Top menu bar */
-    if (y < MENUBAR_H) {
-        if (x < 96) { apple_menu_open = !apple_menu_open; g_dirty = true; return; }
-        if (x > fb_w - 170 && x < fb_w - 90) { spotlight_open = !spotlight_open; g_dirty = true; return; }
-        return;
-    }
-
-    /* 4. Dock */
+    /* 7. Dock (11 macOS slots: Launchpad, 9 Apps, Spotlight) */
     int dx, dy, dw, dh;
     get_dock_rect(&dx, &dy, &dw, &dh);
     if (x >= dx && x < dx + dw && y >= dy && y < dy + dh) {
-        int i = (x - (dx + 14)) / 56;
-        if (i >= 0 && i < APP_COUNT) {
-            if (focused_win == i && wins[i].open && !wins[i].minimized) wins[i].minimized = true;
-            else focus_window(i);
-            g_dirty = true;
-        } else if (i == 5) {
-            spotlight_open = !spotlight_open;
-            g_dirty = true;
+        for (int i = 0; i < DOCK_ITEMS; i++) {
+            int ix = dx + 12 + i * 50;
+            if (x >= ix && x < ix + 44) {
+                int aidx = dock_slots[i].app_idx;
+                if (aidx == -1) {
+                    bool was = launchpad_open;
+                    close_all_overlays();
+                    launchpad_open = !was;
+                    if (launchpad_open) scan_application_bundles();
+                    mark_dirty_full();
+                } else if (aidx == -2) {
+                    bool was = spotlight_open;
+                    close_all_overlays();
+                    spotlight_open = !was;
+                    spotlight_sel = 0;
+                    if (spotlight_open) scan_application_bundles();
+                    mark_dirty_full();
+                } else if (aidx >= 0 && aidx < APP_COUNT) {
+                    if (focused_win == aidx && wins[aidx].open && !wins[aidx].minimized) {
+                        wins[aidx].minimized = true;
+                        mark_dirty_full();
+                    } else {
+                        launch_starter_app((AppType)aidx);
+                    }
+                }
+                return;
+            }
         }
         return;
     }
 
-    /* 5. Windows */
+    /* 8. Windows */
     int widx = hit_top_window(x, y);
     if (widx < 0) return;
     focus_window(widx);
     Window *w = &wins[widx];
 
-    /* Title bar: traffic lights or drag */
+    /* Title bar: traffic lights, double-click zoom, or drag */
     if (y < w->y + TITLEBAR_H) {
         int ty = w->y + TITLEBAR_H / 2;
-        if (abs(x - (w->x + 18)) <= 8 && abs(y - ty) <= 8) { w->open = false; g_dirty = true; return; }
-        if (abs(x - (w->x + 38)) <= 8 && abs(y - ty) <= 8) { w->minimized = true; g_dirty = true; return; }
+        if (abs(x - (w->x + 18)) <= 8 && abs(y - ty) <= 8) { w->open = false; mark_dirty_full(); return; }
+        if (abs(x - (w->x + 38)) <= 8 && abs(y - ty) <= 8) { w->minimized = true; mark_dirty_full(); return; }
         if (abs(x - (w->x + 58)) <= 8 && abs(y - ty) <= 8) { toggle_maximize(widx); return; }
+        long long now_ms = monotonic_ms();
+        if (last_title_click_win == widx && (now_ms - last_title_click_ms) < 400) {
+            last_title_click_win = -1;
+            last_title_click_ms = 0;
+            toggle_maximize(widx);
+            return;
+        }
+        last_title_click_win = widx;
+        last_title_click_ms = now_ms;
         if (!w->maximized) {
             drag_win = widx;
             drag_off_x = x - w->x;
@@ -2265,10 +2529,30 @@ static void handle_mouse_down(int x, int y) {
         return;
     }
 
+    /* Bottom-right corner resize grip */
+    if (!w->maximized && x >= w->x + w->w - 18 && y >= w->y + w->h - 18) {
+        resize_win = widx;
+        resize_start_x = x;
+        resize_start_y = y;
+        resize_orig_w = w->w;
+        resize_orig_h = w->h;
+        return;
+    }
+
     /* App-specific click handlers */
     int bx = w->x + 1, by = w->y + TITLEBAR_H, bw = w->w - 2, bh = w->h - TITLEBAR_H - 1;
     if (widx == APP_FILES) {
-        int list_x = bx + 10, list_y = by + 42, list_w = (bw * 44) / 100, list_h = bh - 52;
+        int sb_x = bx + 10, sb_y = by + 42, sb_w = 128, sb_h = bh - 52;
+        if (x >= sb_x && x < sb_x + sb_w && y >= sb_y + 30 && y < sb_y + sb_h) {
+            int fav = (y - (sb_y + 30)) / 26;
+            if (fav >= 0 && fav < 7) {
+                fm_load_dir(finder_sb_paths[fav]);
+                mark_dirty_rect(w->x, w->y, w->x + w->w, w->y + w->h);
+                return;
+            }
+        }
+        int list_x = sb_x + sb_w + 10, list_y = sb_y;
+        int list_w = ((bw - sb_w - 30) * 44) / 100, list_h = sb_h;
         if (x >= list_x && x < list_x + list_w && y >= list_y + 6 && y < list_y + list_h) {
             int row = (y - (list_y + 6)) / 22;
             fm_open_entry(fm_scroll + row);
@@ -2316,6 +2600,7 @@ static void handle_mouse_down(int x, int y) {
                 fwrite(notes_buf, 1, (size_t)notes_len, f);
                 fclose(f);
                 snprintf(notes_status, sizeof(notes_status), "Saved /tmp/mochi-notes.txt");
+                show_toast("Saved /tmp/mochi-notes.txt");
             } else {
                 snprintf(notes_status, sizeof(notes_status), "Save failed");
             }
@@ -2335,6 +2620,16 @@ static void handle_mouse_down(int x, int y) {
                 }
             }
         }
+    } else if (widx == APP_SETTINGS) {
+        handle_settings_click(w, x, y);
+    } else if (widx == APP_MONITOR) {
+        handle_monitor_click(w, x, y);
+    } else if (widx == APP_CLOCK) {
+        handle_clock_click(w, x, y);
+    } else if (widx == APP_CALENDAR) {
+        handle_calendar_click(w, x, y);
+    } else if (widx == APP_SKETCH) {
+        handle_sketch_click(w, x, y);
     }
 }
 
@@ -2377,28 +2672,124 @@ static void handle_key(int code, int value) {
     bool down = (value == 1 || value == 2);
     if (code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT) { mod_shift = (value != 0); return; }
     if (code == KEY_LEFTCTRL  || code == KEY_RIGHTCTRL)  { mod_ctrl  = (value != 0); return; }
-    if (code == KEY_LEFTALT   || code == KEY_RIGHTALT)   { mod_alt   = (value != 0); return; }
+    if (code == KEY_LEFTALT   || code == KEY_RIGHTALT)   {
+        mod_alt = (value != 0);
+        if (!mod_alt && switcher_open) switcher_commit();
+        return;
+    }
     if (code == KEY_CAPSLOCK && value == 1)              { mod_caps  = !mod_caps; return; }
     if (!down) return;
 
     /* Ctrl+Alt+Backspace -> clean exit to text shell */
     if (mod_ctrl && mod_alt && code == KEY_BACKSPACE) { g_running = 0; return; }
+
+    /* Lock screen: Enter / Space / Esc unlocks */
+    if (lock_screen_open) {
+        if (code == KEY_ENTER || code == KEY_SPACE || code == KEY_ESC) {
+            lock_screen_open = false;
+            show_toast("Unlocked MochiOS");
+            mark_dirty_full();
+        }
+        return;
+    }
+
+    /* Ctrl+Alt+L -> Lock Screen */
+    if (mod_ctrl && mod_alt && code == KEY_L && value == 1) {
+        close_all_overlays();
+        lock_screen_open = true;
+        mark_dirty_full();
+        return;
+    }
+
     /* Super or Alt+Space -> Spotlight */
-    if ((code == KEY_LEFTMETA && value == 1) || (mod_alt && code == KEY_SPACE)) {
-        spotlight_open = !spotlight_open;
+    if ((code == KEY_LEFTMETA && value == 1) || (mod_alt && code == KEY_SPACE && value == 1)) {
+        bool was = spotlight_open;
+        close_all_overlays();
+        spotlight_open = !was;
         spotlight_sel = 0;
-        g_dirty = true;
+        if (spotlight_open) scan_application_bundles();
+        mark_dirty_full();
+        return;
+    }
+
+    /* macOS Global Shell & Window Shortcuts (Alt+...) */
+    if (mod_alt && value == 1) {
+        if (code == KEY_L) {
+            bool was = launchpad_open;
+            close_all_overlays();
+            launchpad_open = !was;
+            if (launchpad_open) scan_application_bundles();
+            mark_dirty_full();
+            return;
+        }
+        if (code == KEY_M) {
+            bool was = mission_control_open;
+            close_all_overlays();
+            mission_control_open = !was;
+            mark_dirty_full();
+            return;
+        }
+        if (code == KEY_C) {
+            bool was = control_center_open;
+            close_all_overlays();
+            control_center_open = !was;
+            mark_dirty_full();
+            return;
+        }
+        if (code == KEY_TAB) {
+            switcher_step(mod_shift ? -1 : 1);
+            return;
+        }
+        if (code == KEY_W && focused_win >= 0 && focused_win < APP_COUNT) {
+            wins[focused_win].open = false;
+            mark_dirty_full();
+            return;
+        }
+        if (code == KEY_LEFT  && focused_win >= 0) { tile_window_left(focused_win);  return; }
+        if (code == KEY_RIGHT && focused_win >= 0) { tile_window_right(focused_win); return; }
+        if (code == KEY_UP    && focused_win >= 0) { toggle_maximize(focused_win);   return; }
+        if (code == KEY_DOWN  && focused_win >= 0) { center_window(focused_win);     return; }
+    }
+
+    /* Launchpad typing / filtering / launch */
+    if (launchpad_open) {
+        if (code == KEY_ESC) {
+            launchpad_open = false;
+            launchpad_query[0] = '\0';
+            mark_dirty_full();
+            return;
+        }
+        if (code == KEY_ENTER) {
+            launch_launchpad_first_match();
+            return;
+        }
+        if (code == KEY_BACKSPACE) {
+            size_t l = strlen(launchpad_query);
+            if (l > 0) launchpad_query[l - 1] = '\0';
+            mark_dirty_full();
+            return;
+        }
+        char ch = keycode_to_ascii(code, mod_shift, mod_caps);
+        if (ch && strlen(launchpad_query) < sizeof(launchpad_query) - 1) {
+            size_t l = strlen(launchpad_query);
+            launchpad_query[l] = ch;
+            launchpad_query[l + 1] = '\0';
+            mark_dirty_full();
+        }
         return;
     }
 
     if (spotlight_open) {
-        if (code == KEY_ESC) { spotlight_open = false; g_dirty = true; return; }
-        if (code == KEY_DOWN) { spotlight_sel = (spotlight_sel + 1) % SPOT_COUNT; g_dirty = true; return; }
-        if (code == KEY_UP) { spotlight_sel = (spotlight_sel + SPOT_COUNT - 1) % SPOT_COUNT; g_dirty = true; return; }
+        int mcnt = spotlight_match_count();
+        if (code == KEY_ESC) { spotlight_open = false; spotlight_query[0] = '\0'; mark_dirty_full(); return; }
+        if (code == KEY_DOWN && mcnt > 0) { spotlight_sel = (spotlight_sel + 1) % mcnt; mark_dirty_full(); return; }
+        if (code == KEY_UP && mcnt > 0) { spotlight_sel = (spotlight_sel + mcnt - 1) % mcnt; mark_dirty_full(); return; }
         if (code == KEY_ENTER) {
             int shown = 0;
-            for (int i = 0; i < SPOT_COUNT; i++) {
-                if (!strcasestr_simple(spot_items[i], spotlight_query)) continue;
+            int total = spotlight_total_count();
+            for (int i = 0; i < total && shown < 8; i++) {
+                const char *lbl = spotlight_entry_label(i);
+                if (!lbl || !strcasestr_simple(lbl, spotlight_query)) continue;
                 if (shown == spotlight_sel) { execute_spotlight_item(i); return; }
                 shown++;
             }
@@ -2407,14 +2798,21 @@ static void handle_key(int code, int value) {
         if (code == KEY_BACKSPACE) {
             size_t l = strlen(spotlight_query);
             if (l > 0) spotlight_query[l - 1] = '\0';
-            spotlight_sel = 0; g_dirty = true; return;
+            spotlight_sel = 0; mark_dirty_full(); return;
         }
         char ch = keycode_to_ascii(code, mod_shift, mod_caps);
         if (ch && strlen(spotlight_query) < sizeof(spotlight_query) - 1) {
             size_t l = strlen(spotlight_query);
             spotlight_query[l] = ch; spotlight_query[l + 1] = '\0';
-            spotlight_sel = 0; g_dirty = true;
+            spotlight_sel = 0; mark_dirty_full();
         }
+        return;
+    }
+
+    /* Escape closes open shell overlays (Mission Control, Control Center, Menus, Switcher) */
+    if (code == KEY_ESC && (active_menu >= 0 || control_center_open || mission_control_open || ctx_menu_open || switcher_open)) {
+        close_all_overlays();
+        mark_dirty_full();
         return;
     }
 
@@ -2450,6 +2848,16 @@ static void handle_key(int code, int value) {
                 char s[2] = { (char)toupper((unsigned char)ch), '\0' };
                 calc_press(s);
             }
+        }
+    } else if (focused_win == APP_MONITOR) {
+        if (code == KEY_DOWN && proc_scroll + 1 < proc_count) {
+            proc_scroll++;
+            Window *mw = &wins[APP_MONITOR];
+            mark_dirty_rect(mw->x, mw->y, mw->x + mw->w, mw->y + mw->h);
+        } else if (code == KEY_UP && proc_scroll > 0) {
+            proc_scroll--;
+            Window *mw = &wins[APP_MONITOR];
+            mark_dirty_rect(mw->x, mw->y, mw->x + mw->w, mw->y + mw->h);
         }
     }
 }
@@ -2504,6 +2912,7 @@ static void cleanup_all(void) {
     }
     if (mice_fd >= 0) close(mice_fd);
     if (term.master_fd >= 0) close(term.master_fd);
+    cleanup_desktop_ipc();
     if (tty_fd >= 0) {
         ioctl(tty_fd, KDSETMODE, KD_TEXT);
         close(tty_fd);
@@ -2575,6 +2984,8 @@ int main(void) {
     init_ui_fonts();
     load_glass_shader_uniforms();
     refresh_sys_stats(true);
+    scan_application_bundles();
+    init_desktop_ipc();
     init_windows();
     fm_load_dir("/");
     term_spawn();
@@ -2583,13 +2994,15 @@ int main(void) {
     render_frame();
 
     /* Announce ready status on serial/stdout for diagnostics & CI verification */
-    printf("MOCHI_DESKTOP_READY %dx%d@%dbpp (%.16s) font=%s shader=%s\n",
+    printf("MOCHI_DESKTOP_READY %dx%d@%dbpp (%.16s) font=%s shader=%s apps=%d+%d\n",
            fb_w, fb_h, (int)vinfo.bits_per_pixel, finfo.id,
            active_font_name(),
-           glass_u.loaded_glsl ? "liquid_glass.frag.glsl" : "builtin");
+           glass_u.loaded_glsl ? "liquid_glass.frag.glsl" : "builtin",
+           APP_COUNT, custom_app_count);
     fflush(stdout);
 
-    struct pollfd pfds[MAX_INPUT_FDS + 2];
+    struct pollfd pfds[MAX_INPUT_FDS + 3];
+    int prev_hover_mx = -1, prev_hover_my = -1;
     while (g_running) {
         int nfds = 0;
         for (int i = 0; i < num_inputs; i++) {
@@ -2608,6 +3021,13 @@ int main(void) {
         if (mice_fd >= 0) {
             mice_pfd = nfds;
             pfds[nfds].fd = mice_fd;
+            pfds[nfds].events = POLLIN;
+            nfds++;
+        }
+        int ipc_pfd = -1;
+        if (ipc_fd >= 0) {
+            ipc_pfd = nfds;
+            pfds[nfds].fd = ipc_fd;
             pfds[nfds].events = POLLIN;
             nfds++;
         }
@@ -2634,6 +3054,12 @@ int main(void) {
                                 if (term.scroll_off > 120) term.scroll_off = 120;
                                 Window *tw = &wins[APP_TERMINAL];
                                 mark_dirty_rect(tw->x, tw->y, tw->x + tw->w, tw->y + tw->h);
+                            } else if (focused_win == APP_MONITOR) {
+                                proc_scroll -= ev.value * 2;
+                                if (proc_scroll < 0) proc_scroll = 0;
+                                if (proc_scroll >= proc_count) proc_scroll = proc_count > 0 ? proc_count - 1 : 0;
+                                Window *mw = &wins[APP_MONITOR];
+                                mark_dirty_rect(mw->x, mw->y, mw->x + mw->w, mw->y + mw->h);
                             }
                         }
                     } else if (ev.type == EV_ABS && inputs[i].has_abs) {
@@ -2647,6 +3073,8 @@ int main(void) {
                     } else if (ev.type == EV_KEY) {
                         if (ev.code == BTN_LEFT) {
                             mouse_left = (ev.value != 0);
+                        } else if (ev.code == BTN_RIGHT) {
+                            mouse_right = (ev.value != 0);
                         } else if (inputs[i].is_kbd) {
                             handle_key(ev.code, ev.value);
                         }
@@ -2669,10 +3097,14 @@ int main(void) {
             if (mice_pfd >= 0 && (pfds[mice_pfd].revents & POLLIN)) {
                 signed char pkt[3];
                 while (read(mice_fd, pkt, 3) == 3) {
-                    mouse_left = (pkt[0] & 1) != 0;
+                    mouse_left  = (pkt[0] & 1) != 0;
+                    mouse_right = (pkt[0] & 2) != 0;
                     mouse_x += pkt[1];
                     mouse_y -= pkt[2];
                 }
+            }
+            if (ipc_pfd >= 0 && (pfds[ipc_pfd].revents & POLLIN)) {
+                poll_desktop_ipc();
             }
         }
 
@@ -2681,10 +3113,49 @@ int main(void) {
         if (mouse_x >= fb_w) mouse_x = fb_w - 1;
         if (mouse_y >= fb_h) mouse_y = fb_h - 1;
 
+        /* Right-click on desktop background opens macOS Context Menu */
+        if (mouse_right && !prev_mouse_right) {
+            if (!lock_screen_open && !launchpad_open && !mission_control_open && mouse_y >= MENUBAR_H) {
+                int dx, dy, dw, dh;
+                get_dock_rect(&dx, &dy, &dw, &dh);
+                bool on_dock = (mouse_x >= dx && mouse_x < dx + dw && mouse_y >= dy && mouse_y < dy + dh);
+                if (!on_dock && hit_top_window(mouse_x, mouse_y) < 0) {
+                    close_all_overlays();
+                    ctx_menu_open = true;
+                    ctx_menu_x = mouse_x;
+                    ctx_menu_y = mouse_y;
+                    mark_dirty_full();
+                }
+            }
+        }
+        prev_mouse_right = mouse_right;
+
         if (mouse_left && !prev_mouse_left) {
             handle_mouse_down(mouse_x, mouse_y);
         } else if (!mouse_left && prev_mouse_left) {
             drag_win = -1;
+            resize_win = -1;
+            sketch_drawing = false;
+        } else if (mouse_left && resize_win >= 0) {
+            Window *rw = &wins[resize_win];
+            int nw = resize_orig_w + (mouse_x - resize_start_x);
+            int nh = resize_orig_h + (mouse_y - resize_start_y);
+            int max_w = fb_w - rw->x - 8;
+            int max_h = fb_h - DOCK_H - DOCK_MARGIN_B - rw->y - 8;
+            if (nw < 320) nw = 320;
+            if (nh < 240) nh = 240;
+            if (nw > max_w) nw = max_w;
+            if (nh > max_h) nh = max_h;
+            if (nw != rw->w || nh != rw->h) {
+                mark_dirty_rect(rw->x - 14, rw->y - 6, rw->x + rw->w + 14, rw->y + rw->h + 18);
+                rw->w = nw;
+                rw->h = nh;
+                if (resize_win == APP_TERMINAL) term_update_winsize();
+                mark_dirty_rect(rw->x - 14, rw->y - 6, rw->x + rw->w + 14, rw->y + rw->h + 18);
+            }
+        } else if (mouse_left && sketch_drawing && focused_win == APP_SKETCH &&
+                   wins[APP_SKETCH].open && !wins[APP_SKETCH].minimized) {
+            handle_sketch_drag(&wins[APP_SKETCH], mouse_x, mouse_y);
         } else if (mouse_left && drag_win >= 0) {
             Window *dw = &wins[drag_win];
             int nx = mouse_x - drag_off_x;
@@ -2699,7 +3170,19 @@ int main(void) {
         }
         prev_mouse_left = mouse_left;
 
-        /* Dock / dropdown hover updates only their small bounding rect */
+        /* macOS hover-scrubbing across top menu bar while a menu is open */
+        if (active_menu >= 0 && mouse_y < MENUBAR_H) {
+            for (int m = 0; m < 5; m++) {
+                if (m != active_menu && mouse_x >= top_menus[m].x0 - 4 && mouse_x < top_menus[m].x1 + 4) {
+                    active_menu = m;
+                    last_menu_hover = -1;
+                    mark_dirty_full();
+                    break;
+                }
+            }
+        }
+
+        /* Dock / dropdown / overlay hover updates */
         int new_dock = hover_dock_idx(mouse_x, mouse_y);
         if (new_dock != last_dock_hover) {
             int dx, dy, dw, dh;
@@ -2709,18 +3192,46 @@ int main(void) {
         }
         int new_menu = hover_menu_idx(mouse_x, mouse_y);
         if (new_menu != last_menu_hover) {
-            mark_dirty_rect(6, MENUBAR_H, 226, MENUBAR_H + 196);
+            if (active_menu >= 0 && active_menu < 5) {
+                int mx, my, mw, mh;
+                get_menu_dropdown_rect(active_menu, &mx, &my, &mw, &mh);
+                mark_dirty_rect(mx - 12, my - 6, mx + mw + 12, my + mh + 16);
+            }
             last_menu_hover = new_menu;
         }
+        if ((launchpad_open || mission_control_open || ctx_menu_open) &&
+            (mouse_x != prev_hover_mx || mouse_y != prev_hover_my)) {
+            mark_dirty_full();
+            prev_hover_mx = mouse_x;
+            prev_hover_my = mouse_y;
+        }
 
-        /* 1s periodic tick refreshes ONLY menu bar + System Monitor window */
+        /* 1s periodic tick refreshes menu bar, Clock, Activity Monitor, Lock Screen & toast expiry */
         time_t now = time(NULL);
         if (now != sys_stats.last_refresh) {
             refresh_sys_stats(false);
+            tick_clock_app(now);
             mark_dirty_rect(0, 0, fb_w, MENUBAR_H);
-            if (wins[APP_SYSTEM].open && !wins[APP_SYSTEM].minimized) {
-                Window *sw = &wins[APP_SYSTEM];
-                mark_dirty_rect(sw->x, sw->y, sw->x + sw->w, sw->y + sw->h);
+            if (toast_msg[0] && now > toast_until) {
+                toast_msg[0] = '\0';
+                mark_dirty_full();
+            }
+            if (lock_screen_open) {
+                mark_dirty_full();
+            } else {
+                if (wins[APP_SYSTEM].open && !wins[APP_SYSTEM].minimized) {
+                    Window *sw = &wins[APP_SYSTEM];
+                    mark_dirty_rect(sw->x, sw->y, sw->x + sw->w, sw->y + sw->h);
+                }
+                if (wins[APP_CLOCK].open && !wins[APP_CLOCK].minimized) {
+                    Window *cw = &wins[APP_CLOCK];
+                    mark_dirty_rect(cw->x, cw->y, cw->x + cw->w, cw->y + cw->h);
+                }
+                if (wins[APP_MONITOR].open && !wins[APP_MONITOR].minimized) {
+                    refresh_activity_monitor();
+                    Window *mw = &wins[APP_MONITOR];
+                    mark_dirty_rect(mw->x, mw->y, mw->x + mw->w, mw->y + mw->h);
+                }
             }
         }
 

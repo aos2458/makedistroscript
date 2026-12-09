@@ -1391,7 +1391,7 @@ step_mochi_desktop() {
 
   local DESKTOP_SRC=""
   for cand in "${SCRIPT_DIR}/desktop" "${PWD}/desktop"; do
-    if [[ -f "${cand}/mochi-desktop.c" && -f "${cand}/font8x16.h" && -f "${cand}/stb_truetype.h" ]]; then
+    if [[ -f "${cand}/mochi-desktop.c" && -f "${cand}/font8x16.h" && -f "${cand}/stb_truetype.h" && -f "${cand}/apps_macos.h" && -f "${cand}/macos_shell.h" ]]; then
       DESKTOP_SRC="${cand}"
       break
     fi
@@ -1402,9 +1402,9 @@ step_mochi_desktop() {
     mkdir -p "${DESKTOP_SRC}"
     local BASE_URL="${MOCHI_DESKTOP_RAW_BASE:-https://raw.githubusercontent.com/aos2458/makedistroscript/main/desktop}"
     log "Downloading mochi-desktop sources from ${BASE_URL}..."
-    wget -qO "${DESKTOP_SRC}/mochi-desktop.c" "${BASE_URL}/mochi-desktop.c"
-    wget -qO "${DESKTOP_SRC}/font8x16.h" "${BASE_URL}/font8x16.h"
-    wget -qO "${DESKTOP_SRC}/stb_truetype.h" "${BASE_URL}/stb_truetype.h"
+    for df in mochi-desktop.c font8x16.h stb_truetype.h apps_macos.h macos_shell.h; do
+      wget -qO "${DESKTOP_SRC}/${df}" "${BASE_URL}/${df}"
+    done
   fi
 
   local BLD="${BUILD_DIR}/mochi-desktop"
@@ -1436,7 +1436,135 @@ step_mochi_desktop() {
   fi
   ln -sfn /System/Library/Shaders "${SYSROOT}/usr/share/mochi-desktop/shaders"
 
-  log "mochi-desktop + GLSL shaders complete ✓ ($(du -h "${SYSROOT}/usr/bin/mochi-desktop" | cut -f1))"
+  # Install macOS-compatible /Applications/*.app starter bundles & /usr/bin/open CLI starter
+  local APP_DIR="${SYSROOT}/Applications"
+  mkdir -p "${APP_DIR}"
+  local -a STARTER_APPS=(
+    "Terminal|com.mochios.terminal|Utilities|Terminal"
+    "Finder|com.mochios.finder|System|Finder"
+    "About MochiOS|com.mochios.about|System|AboutMochiOS"
+    "Notes|com.mochios.notes|Productivity|Notes"
+    "Calculator|com.mochios.calculator|Utilities|Calculator"
+    "System Settings|com.mochios.settings|System|SystemSettings"
+    "Activity Monitor|com.mochios.monitor|Utilities|ActivityMonitor"
+    "Clock|com.mochios.clock|Utilities|Clock"
+    "Calendar|com.mochios.calendar|Productivity|Calendar"
+    "Sketch|com.mochios.sketch|Creativity|Sketch"
+  )
+  local spec app_name bundle_id app_cat exec_bin
+  for spec in "${STARTER_APPS[@]}"; do
+    IFS='|' read -r app_name bundle_id app_cat exec_bin <<< "${spec}"
+    mkdir -p "${APP_DIR}/${app_name}.app/Contents/MacOS"
+    cat > "${APP_DIR}/${app_name}.app/Contents/Info.plist" << PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>${app_name}</string>
+  <key>CFBundleIdentifier</key>
+  <string>${bundle_id}</string>
+  <key>CFBundleVersion</key>
+  <string>1.0</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleExecutable</key>
+  <string>${exec_bin}</string>
+  <key>LSApplicationCategoryType</key>
+  <string>${app_cat}</string>
+  <key>MochiBuiltinApp</key>
+  <string>${app_name}</string>
+</dict>
+</plist>
+PLISTEOF
+    cat > "${APP_DIR}/${app_name}.app/Contents/MacOS/${exec_bin}" << APPEXEOF
+#!/usr/bin/bash
+exec /usr/bin/open -a "${app_name}" "\$@"
+APPEXEOF
+    chmod 0755 "${APP_DIR}/${app_name}.app/Contents/MacOS/${exec_bin}"
+  done
+
+  cat > "${SYSROOT}/usr/bin/open" << 'OPENEOF'
+#!/usr/bin/bash
+# MochiOS macOS-compatible Application & File Starter CLI
+set -e
+
+CTL=""
+for cand in /run/mochi-desktop.ctl /tmp/mochi-desktop.ctl; do
+  if [[ -p "${cand}" ]]; then
+    CTL="${cand}"
+    break
+  fi
+done
+
+send_ctl() {
+  if [[ -z "${CTL}" ]]; then
+    echo "open: mochi-desktop is not running (no control pipe at /run/mochi-desktop.ctl)" >&2
+    return 1
+  fi
+  printf '%s\n' "$1" > "${CTL}"
+}
+
+usage() {
+  cat << 'USAGE'
+Usage: open [options] [file | dir | /Applications/<App>.app]
+  -a <App>           Launch application by name (e.g. open -a Calculator)
+  --list             List installed /Applications/*.app bundles
+  --launchpad        Open Launchpad application starter
+  --mission-control  Open Mission Control window overview
+  --control-center   Open Control Center panel
+  --spotlight        Open Spotlight search
+  --lock             Lock screen
+  --rescan           Rescan /Applications/*.app bundles
+  --toast <msg>      Show macOS-style desktop toast notification
+  --wallpaper <0-3>  Switch wallpaper theme
+  --glass <0-2>      Switch GLSL glass mode (0=Liquid, 1=Crystal, 2=Frosted)
+  --font <0-3>       Switch TrueType UI font
+USAGE
+}
+
+if [[ $# -eq 0 ]]; then
+  usage
+  exit 0
+fi
+
+case "$1" in
+  -h|--help)
+    usage
+    ;;
+  --list)
+    for app in /Applications/*.app; do
+      [[ -d "${app}" ]] && basename "${app}"
+    done
+    ;;
+  --launchpad)       send_ctl "launchpad" ;;
+  --mission-control) send_ctl "mission" ;;
+  --control-center)  send_ctl "control" ;;
+  --spotlight)       send_ctl "spotlight" ;;
+  --lock)            send_ctl "lock" ;;
+  --rescan)          send_ctl "rescan" ;;
+  --toast)           shift; send_ctl "toast $*" ;;
+  --wallpaper)       shift; send_ctl "wallpaper ${1:-0}" ;;
+  --glass)           shift; send_ctl "glass ${1:-0}" ;;
+  --font)            shift; send_ctl "font ${1:-0}" ;;
+  -a)
+    shift
+    [[ $# -ge 1 ]] || { echo "open: -a requires an application name" >&2; exit 1; }
+    send_ctl "open $1"
+    ;;
+  *)
+    target="$1"
+    if [[ -e "${target}" && "${target}" != /* ]]; then
+      target="$(pwd)/${target}"
+    fi
+    send_ctl "open ${target}"
+    ;;
+esac
+OPENEOF
+  chmod 0755 "${SYSROOT}/usr/bin/open"
+  ln -sfn open "${SYSROOT}/usr/bin/mochi-app"
+
+  log "mochi-desktop + GLSL shaders + /Applications starter bundles complete ✓ ($(du -h "${SYSROOT}/usr/bin/mochi-desktop" | cut -f1))"
   mark_done "mochi-desktop"
 }
 
