@@ -38,6 +38,17 @@
 
 #include "font8x16.h"
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
+#pragma GCC diagnostic pop
+
 /* ─── Palette Tokens (Twilight Sakura Liquid Glass) ───────────────────────── */
 #define COL_TEXT_HI     0xFFFCEEF5u
 #define COL_TEXT_MID    0xFFC9B8D8u
@@ -503,8 +514,235 @@ static void draw_text_s(int x, int y, const char *s, uint32_t argb, int scale) {
     }
 }
 
+/* ─── Anti-Aliased Cached TrueType System Font Engine ─────────────────────── */
+#define UI_FONT_COUNT 4
+#define UI_FONT_PX    16.0f
+
+typedef struct {
+    uint8_t *alpha;
+    int w, h;
+    int xoff, yoff;
+    int advance;
+} CachedGlyph;
+
+typedef struct {
+    char label[48];
+    char pill[16];
+    char path[256];
+    bool is_alias;
+    bool loaded;
+    int ascent;
+    int line_h;
+    CachedGlyph glyphs[95]; /* ASCII 32..126 */
+} UIFontSlot;
+
+static UIFontSlot ui_fonts[UI_FONT_COUNT];
+static int active_font = -1;
+
+static bool file_exists_readable(const char *p) {
+    return p && p[0] && access(p, R_OK) == 0;
+}
+
+static bool load_ui_font_slot(int idx) {
+    if (idx < 0 || idx >= UI_FONT_COUNT) return false;
+    UIFontSlot *slot = &ui_fonts[idx];
+    if (slot->loaded) return true;
+    if (!file_exists_readable(slot->path)) return false;
+
+    FILE *f = fopen(slot->path, "rb");
+    if (!f) return false;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    long sz = ftell(f);
+    if (sz <= 0 || sz > 32 * 1024 * 1024) { fclose(f); return false; }
+    rewind(f);
+    uint8_t *buf = malloc((size_t)sz);
+    if (!buf) { fclose(f); return false; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return false; }
+    fclose(f);
+
+    stbtt_fontinfo info;
+    int offset = stbtt_GetFontOffsetForIndex(buf, 0);
+    if (offset < 0 || !stbtt_InitFont(&info, buf, offset)) {
+        free(buf);
+        return false;
+    }
+
+    float scale = stbtt_ScaleForPixelHeight(&info, UI_FONT_PX);
+    int raw_ascent = 0, raw_descent = 0, raw_gap = 0;
+    stbtt_GetFontVMetrics(&info, &raw_ascent, &raw_descent, &raw_gap);
+    slot->ascent = (int)floorf((float)raw_ascent * scale + 0.5f);
+    slot->line_h = (int)floorf((float)(raw_ascent - raw_descent + raw_gap) * scale + 0.5f);
+    if (slot->line_h < FONT_H) slot->line_h = FONT_H;
+
+    for (int ch = 32; ch <= 126; ch++) {
+        CachedGlyph *g = &slot->glyphs[ch - 32];
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&info, ch, &adv, &lsb);
+        g->advance = (int)floorf((float)adv * scale + 0.5f);
+        if (g->advance < 2) g->advance = 4;
+        if (ch == ' ') {
+            g->alpha = NULL; g->w = 0; g->h = 0; g->xoff = 0; g->yoff = 0;
+            continue;
+        }
+        int gw = 0, gh = 0, xo = 0, yo = 0;
+        uint8_t *bmp = stbtt_GetCodepointBitmap(&info, 0.0f, scale, ch, &gw, &gh, &xo, &yo);
+        if (bmp && gw > 0 && gh > 0) {
+            g->alpha = malloc((size_t)gw * (size_t)gh);
+            if (g->alpha) {
+                memcpy(g->alpha, bmp, (size_t)gw * (size_t)gh);
+                g->w = gw; g->h = gh; g->xoff = xo; g->yoff = yo;
+            }
+        }
+        if (bmp) stbtt_FreeBitmap(bmp, NULL);
+    }
+
+    free(buf);
+    slot->loaded = true;
+    return true;
+}
+
+static void init_ui_fonts(void) {
+    memset(ui_fonts, 0, sizeof(ui_fonts));
+
+    snprintf(ui_fonts[0].label, sizeof(ui_fonts[0].label), "Inter Variable");
+    snprintf(ui_fonts[0].pill,  sizeof(ui_fonts[0].pill),  "Inter");
+    snprintf(ui_fonts[0].path,  sizeof(ui_fonts[0].path),  "/System/Library/Fonts/Inter-Variable.ttf");
+
+    snprintf(ui_fonts[1].label, sizeof(ui_fonts[1].label), "Google Sans");
+    snprintf(ui_fonts[1].pill,  sizeof(ui_fonts[1].pill),  "Google");
+    snprintf(ui_fonts[1].path,  sizeof(ui_fonts[1].path),  "/System/Library/Fonts/GoogleSans-Variable.ttf");
+
+    snprintf(ui_fonts[2].label, sizeof(ui_fonts[2].label), "Noto Sans");
+    snprintf(ui_fonts[2].pill,  sizeof(ui_fonts[2].pill),  "Noto");
+    snprintf(ui_fonts[2].path,  sizeof(ui_fonts[2].path),  "/System/Library/Fonts/NotoSans-Variable.ttf");
+
+    /* SF Pro: load user-supplied Apple SF Pro TTF if installed, else alias cleanly to Inter Variable */
+    const char *sf_candidates[] = {
+        "/System/Library/Fonts/Custom/SF-Pro.ttf",
+        "/System/Library/Fonts/Custom/SF-Pro-Display-Regular.ttf",
+        "/System/Library/Fonts/Custom/SF-Pro-Text-Regular.ttf",
+        "/System/Library/Fonts/Custom/SFPro.ttf",
+        "/System/Library/Fonts/SF-Pro.ttf",
+        NULL
+    };
+    const char *sf_found = NULL;
+    for (int i = 0; sf_candidates[i]; i++) {
+        if (file_exists_readable(sf_candidates[i])) { sf_found = sf_candidates[i]; break; }
+    }
+    snprintf(ui_fonts[3].pill, sizeof(ui_fonts[3].pill), "SF Pro");
+    if (sf_found) {
+        snprintf(ui_fonts[3].label, sizeof(ui_fonts[3].label), "San Francisco (SF Pro)");
+        snprintf(ui_fonts[3].path,  sizeof(ui_fonts[3].path),  "%.255s", sf_found);
+        ui_fonts[3].is_alias = false;
+    } else {
+        snprintf(ui_fonts[3].label, sizeof(ui_fonts[3].label), "SF Pro (Inter alias)");
+        snprintf(ui_fonts[3].path,  sizeof(ui_fonts[3].path),  "/System/Library/Fonts/Inter-Variable.ttf");
+        ui_fonts[3].is_alias = true;
+    }
+
+    for (int i = 0; i < UI_FONT_COUNT; i++) {
+        if (load_ui_font_slot(i)) {
+            active_font = i;
+            break;
+        }
+    }
+}
+
+static void select_ui_font(int idx) {
+    if (idx < 0 || idx >= UI_FONT_COUNT) return;
+    if (load_ui_font_slot(idx)) {
+        active_font = idx;
+        mark_dirty_full();
+    }
+}
+
+static void free_ui_fonts(void) {
+    for (int i = 0; i < UI_FONT_COUNT; i++) {
+        for (int g = 0; g < 95; g++) {
+            free(ui_fonts[i].glyphs[g].alpha);
+            ui_fonts[i].glyphs[g].alpha = NULL;
+        }
+        ui_fonts[i].loaded = false;
+    }
+    active_font = -1;
+}
+
+static const char *active_font_name(void) {
+    if (active_font >= 0 && active_font < UI_FONT_COUNT && ui_fonts[active_font].loaded) {
+        return ui_fonts[active_font].label;
+    }
+    return "Bitmap 8x16";
+}
+
+static int ui_text_width(const char *s) {
+    if (!s) return 0;
+    if (active_font < 0 || !ui_fonts[active_font].loaded) {
+        return (int)strlen(s) * FONT_W;
+    }
+    UIFontSlot *slot = &ui_fonts[active_font];
+    int w = 0, max_w = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\n') { if (w > max_w) max_w = w; w = 0; continue; }
+        unsigned char c = (unsigned char)*p;
+        if (c < 32 || c > 126) c = ' ';
+        w += slot->glyphs[c - 32].advance;
+    }
+    return w > max_w ? w : max_w;
+}
+
 static void draw_text(int x, int y, const char *s, uint32_t argb) {
-    draw_text_s(x, y, s, argb, 1);
+    if (!s || !*s) return;
+    if (active_font < 0 || !ui_fonts[active_font].loaded) {
+        draw_text_s(x, y, s, argb, 1);
+        return;
+    }
+    UIFontSlot *slot = &ui_fonts[active_font];
+    uint32_t base_a = (argb >> 24) & 0xFFu;
+    if (base_a == 0) return;
+    uint32_t cr = (argb >> 16) & 0xFFu;
+    uint32_t cg = (argb >> 8) & 0xFFu;
+    uint32_t cb = argb & 0xFFu;
+
+    int cx = x;
+    int baseline = y + slot->ascent + 1;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\n') {
+            cx = x;
+            baseline += slot->line_h;
+            continue;
+        }
+        unsigned char c = (unsigned char)*p;
+        if (c < 32 || c > 126) c = ' ';
+        CachedGlyph *g = &slot->glyphs[c - 32];
+        if (g->alpha && g->w > 0 && g->h > 0) {
+            int gx0 = cx + g->xoff;
+            int gy0 = baseline + g->yoff;
+            int sx0 = gx0 < clip_x0 ? (clip_x0 - gx0) : 0;
+            int sy0 = gy0 < clip_y0 ? (clip_y0 - gy0) : 0;
+            int sx1 = (gx0 + g->w > clip_x1) ? (clip_x1 - gx0) : g->w;
+            int sy1 = (gy0 + g->h > clip_y1) ? (clip_y1 - gy0) : g->h;
+            for (int row = sy0; row < sy1; row++) {
+                uint32_t *dst = &backbuf[(gy0 + row) * fb_w + gx0];
+                const uint8_t *arow = &g->alpha[row * g->w];
+                for (int col = sx0; col < sx1; col++) {
+                    uint32_t a = arow[col];
+                    if (a == 0) continue;
+                    if (base_a < 255) a = (a * base_a) >> 8;
+                    if (a >= 254) {
+                        dst[col] = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
+                    } else {
+                        uint32_t inv = 255u - a;
+                        uint32_t d = dst[col];
+                        uint32_t rr = (cr * a + ((d >> 16) & 0xFFu) * inv) >> 8;
+                        uint32_t gg = (cg * a + ((d >> 8) & 0xFFu) * inv) >> 8;
+                        uint32_t bb = (cb * a + (d & 0xFFu) * inv) >> 8;
+                        dst[col] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
+                    }
+                }
+            }
+        }
+        cx += g->advance;
+    }
 }
 
 /* ─── Procedural Twilight Sakura Wallpaper ────────────────────────────────── */
@@ -1117,7 +1355,7 @@ static void init_windows(void) {
     int th = (fb_h * 64) / 100; if (th > 480) th = 480; if (th < 320) th = 320;
 
     wins[APP_TERMINAL] = (Window){ APP_TERMINAL, "Terminal - bash 5.3", 36, MENUBAR_H + 28, tw, th, 0,0,0,0, true, false, false, 2 };
-    wins[APP_SYSTEM]   = (Window){ APP_SYSTEM,   "About MochiOS & System", 36 + tw + 22, MENUBAR_H + 28, fb_w - tw - 94, 390, 0,0,0,0, true, false, false, 1 };
+    wins[APP_SYSTEM]   = (Window){ APP_SYSTEM,   "About MochiOS & System", 36 + tw + 22, MENUBAR_H + 28, fb_w - tw - 94, 424, 0,0,0,0, true, false, false, 1 };
     if (wins[APP_SYSTEM].w < 340) { wins[APP_SYSTEM].x = fb_w - 380; wins[APP_SYSTEM].w = 350; }
     wins[APP_FILES]    = (Window){ APP_FILES,    "Files - MochiOS", 110, MENUBAR_H + 56, 700, 440, 0,0,0,0, false, false, false, 0 };
     wins[APP_NOTES]    = (Window){ APP_NOTES,    "Notes - /tmp/mochi-notes.txt", 180, MENUBAR_H + 84, 520, 380, 0,0,0,0, false, false, false, 0 };
@@ -1263,7 +1501,7 @@ static void draw_system_body(Window *w) {
     draw_circle(bx + 42, by + 40, 14, COL_SAKURA);
     draw_circle(bx + 37, by + 38, 2, 0xFF171321u);
     draw_circle(bx + 47, by + 38, 2, 0xFF171321u);
-    draw_text_s(bx + 76, by + 20, sys_stats.os_pretty, COL_TEXT_HI, 1);
+    draw_text(bx + 76, by + 20, sys_stats.os_pretty, COL_TEXT_HI);
     draw_text(bx + 76, by + 40, "Native Framebuffer Desktop", COL_SAKURA);
 
     int y = by + 76;
@@ -1307,15 +1545,33 @@ static void draw_system_body(Window *w) {
     snprintf(line, sizeof(line), "%d blobs (/lib/firmware)", sys_stats.fw_files);
     draw_text(bx + 18, y, "Firmware", COL_TEXT_DIM);
     draw_text(bx + 106, y, line, COL_LAVENDER);
-    y += 34;
+    y += 24;
+
+    /* Live System Font selector (Inter Variable, Google Sans, Noto Sans, SF Pro) */
+    draw_text(bx + 18, y, "Font", COL_TEXT_DIM);
+    draw_text(bx + 106, y, active_font_name(), COL_SAKURA);
+    y += 24;
+
+    int pw = (bw - 36 - 18) / UI_FONT_COUNT;
+    for (int i = 0; i < UI_FONT_COUNT; i++) {
+        int px = bx + 18 + i * (pw + 6);
+        bool sel = (active_font == i);
+        fill_rounded_rect(px, y, pw, 24, 6, sel ? COL_SAKURA : COL_PANEL_BG);
+        if (!sel) stroke_rounded_rect(px, y, pw, 24, 6, COL_BORDER);
+        int lw = ui_text_width(ui_fonts[i].pill);
+        draw_text(px + (pw - lw) / 2, y + 4, ui_fonts[i].pill, sel ? 0xFF171321u : COL_TEXT_HI);
+    }
+    y += 38;
 
     /* Action buttons */
     fill_rounded_rect(bx + 18, y, 168, 30, 7, 0xFFE38BB2u);
-    draw_text(bx + 32, y + 7, "Run fastfetch", 0xFF171321u);
+    int ffw = ui_text_width("Run fastfetch");
+    draw_text(bx + 18 + (168 - ffw) / 2, y + 7, "Run fastfetch", 0xFF171321u);
 
     fill_rounded_rect(bx + 198, y, 130, 30, 7, COL_PANEL_BG);
     stroke_rounded_rect(bx + 198, y, 130, 30, 7, COL_BORDER);
-    draw_text(bx + 216, y + 7, "Browse /", COL_TEXT_HI);
+    int brw = ui_text_width("Browse /");
+    draw_text(bx + 198 + (130 - brw) / 2, y + 7, "Browse /", COL_TEXT_HI);
 
     reset_clip();
 }
@@ -1361,8 +1617,7 @@ static void draw_calc_body(Window *w) {
     /* Display */
     fill_rounded_rect(bx + 12, by + 12, bw - 24, 48, 8, COL_TERM_BG);
     stroke_rounded_rect(bx + 12, by + 12, bw - 24, 48, 8, COL_BORDER);
-    int dlen = (int)strlen(calc_disp);
-    draw_text_s(bx + bw - 22 - dlen * FONT_W, by + 28, calc_disp, COL_TEXT_HI, 1);
+    draw_text(bx + bw - 22 - ui_text_width(calc_disp), by + 28, calc_disp, COL_TEXT_HI);
 
     int gx = bx + 12, gy = by + 72, cw = (bw - 24 - 18) / 4, ch = 44;
     for (int r = 0; r < 5; r++) {
@@ -1378,7 +1633,7 @@ static void draw_calc_body(Window *w) {
             uint32_t bg = is_eq ? COL_SAKURA : (is_op ? 0xFF35284Au : COL_PANEL_BG);
             uint32_t fg = is_eq ? 0xFF171321u : (is_op ? COL_SAKURA : COL_TEXT_HI);
             fill_rounded_rect(kx, ky, kw, kh, 8, bg);
-            int tx = kx + (kw - (int)strlen(calc_keys[r][c]) * FONT_W) / 2;
+            int tx = kx + (kw - ui_text_width(calc_keys[r][c])) / 2;
             int ty = ky + (kh - FONT_H) / 2;
             draw_text(tx, ty, calc_keys[r][c], fg);
         }
@@ -1415,7 +1670,7 @@ static void draw_window(int idx) {
     draw_circle(w->x + 58, ty, 6, COL_TRAFFIC_GRN);
 
     /* Centered window title */
-    int tw = (int)strlen(w->title) * FONT_W;
+    int tw = ui_text_width(w->title);
     int tx = w->x + (w->w - tw) / 2;
     if (tx < w->x + 76) tx = w->x + 76;
     set_clip(w->x + 74, w->y, w->w - 86, TITLEBAR_H);
@@ -1447,7 +1702,7 @@ static void draw_menubar(void) {
                             (sys_stats.mem_total_kb - sys_stats.mem_avail_kb) / 1024 : 0;
     char status[96];
     snprintf(status, sizeof(status), "RAM %luM   Search   %s", used_mb, clk);
-    int sx = fb_w - (int)strlen(status) * FONT_W - 14;
+    int sx = fb_w - ui_text_width(status) - 14;
     draw_text(sx, 7, status, COL_TEXT_MID);
 
     /* Dropdown MochiOS menu */
@@ -1502,13 +1757,14 @@ static void draw_dock(void) {
 
         fill_rounded_rect(ix, iy + lift, 44, 44, 11, dock_colors[i]);
         stroke_rounded_rect(ix, iy + lift, 44, 44, 11, hover ? COL_SAKURA : 0x50FFFFFFu);
-        draw_text(ix + 14, iy + lift + 14, dock_glyphs[i], COL_TEXT_HI);
+        int gw = ui_text_width(dock_glyphs[i]);
+        draw_text(ix + (44 - gw) / 2, iy + lift + 14, dock_glyphs[i], COL_TEXT_HI);
 
         if (i < APP_COUNT && wins[i].open) {
             draw_circle(ix + 22, dy + dh - 5, 2, (focused_win == i) ? COL_SAKURA : COL_TEXT_MID);
         }
         if (hover) {
-            int lw = (int)strlen(dock_labels[i]) * FONT_W + 16;
+            int lw = ui_text_width(dock_labels[i]) + 16;
             int lx = ix + 22 - lw / 2;
             fill_rounded_rect(lx, dy - 28, lw, 22, 6, 0xE61A1426u);
             stroke_rounded_rect(lx, dy - 28, lw, 22, 6, 0x44FFDCEBu);
@@ -1820,7 +2076,18 @@ static void handle_mouse_down(int x, int y) {
             fm_open_entry(fm_scroll + row);
         }
     } else if (widx == APP_SYSTEM) {
-        int btn_y = by + 76 + 24 * 4 + 22 + 24 + 34;
+        int pills_y = by + 76 + 24 * 6 + 22 + 24;
+        if (y >= pills_y && y < pills_y + 24) {
+            int pw = (bw - 36 - 18) / UI_FONT_COUNT;
+            for (int i = 0; i < UI_FONT_COUNT; i++) {
+                int px = bx + 18 + i * (pw + 6);
+                if (x >= px && x < px + pw) {
+                    select_ui_font(i);
+                    return;
+                }
+            }
+        }
+        int btn_y = pills_y + 38;
         if (y >= btn_y && y < btn_y + 30) {
             if (x >= bx + 18 && x < bx + 186) {
                 focus_window(APP_TERMINAL);
@@ -2034,6 +2301,7 @@ static void cleanup_all(void) {
     free(backbuf);
     free(wallpaper);
     free(wallpaper_blur);
+    free_ui_fonts();
 }
 
 static int open_real_fb(void) {
@@ -2092,6 +2360,7 @@ int main(void) {
     mouse_y = fb_h / 2;
 
     render_wallpaper();
+    init_ui_fonts();
     refresh_sys_stats(true);
     init_windows();
     fm_load_dir("/");
@@ -2101,7 +2370,8 @@ int main(void) {
     render_frame();
 
     /* Announce ready status on serial/stdout for diagnostics & CI verification */
-    printf("MOCHI_DESKTOP_READY %dx%d@%dbpp (%.16s)\n", fb_w, fb_h, (int)vinfo.bits_per_pixel, finfo.id);
+    printf("MOCHI_DESKTOP_READY %dx%d@%dbpp (%.16s) font=%s\n",
+           fb_w, fb_h, (int)vinfo.bits_per_pixel, finfo.id, active_font_name());
     fflush(stdout);
 
     struct pollfd pfds[MAX_INPUT_FDS + 2];

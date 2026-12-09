@@ -58,6 +58,8 @@ KEEP_DEBUG="${KEEP_DEBUG:-0}"
 BUILD_KERNEL="${BUILD_KERNEL:-0}"
 BUILD_ISO="${BUILD_ISO:-1}"
 BUILD_DESKTOP="${BUILD_DESKTOP:-1}"
+INSTALL_FONTS="${INSTALL_FONTS:-1}"
+CUSTOM_FONTS_DIR="${CUSTOM_FONTS_DIR:-}"
 INSTALL_FIRMWARE="${INSTALL_FIRMWARE:-1}"
 FIRMWARE_COMPRESS="${FIRMWARE_COMPRESS:-none}"
 SKIP_DEPS="${SKIP_DEPS:-0}"
@@ -1389,7 +1391,7 @@ step_mochi_desktop() {
 
   local DESKTOP_SRC=""
   for cand in "${SCRIPT_DIR}/desktop" "${PWD}/desktop"; do
-    if [[ -f "${cand}/mochi-desktop.c" && -f "${cand}/font8x16.h" ]]; then
+    if [[ -f "${cand}/mochi-desktop.c" && -f "${cand}/font8x16.h" && -f "${cand}/stb_truetype.h" ]]; then
       DESKTOP_SRC="${cand}"
       break
     fi
@@ -1402,6 +1404,7 @@ step_mochi_desktop() {
     log "Downloading mochi-desktop sources from ${BASE_URL}..."
     wget -qO "${DESKTOP_SRC}/mochi-desktop.c" "${BASE_URL}/mochi-desktop.c"
     wget -qO "${DESKTOP_SRC}/font8x16.h" "${BASE_URL}/font8x16.h"
+    wget -qO "${DESKTOP_SRC}/stb_truetype.h" "${BASE_URL}/stb_truetype.h"
   fi
 
   local BLD="${BUILD_DIR}/mochi-desktop"
@@ -1417,6 +1420,120 @@ step_mochi_desktop() {
 
   log "mochi-desktop complete ✓ ($(du -h "${SYSROOT}/usr/bin/mochi-desktop" | cut -f1))"
   mark_done "mochi-desktop"
+}
+
+# =============================================================================
+#  STEP 22e — Install System Fonts (Inter Variable, Google Sans, Noto Sans + SF Pro alias/custom slot)
+# =============================================================================
+step_system_fonts() {
+  if [[ "${INSTALL_FONTS}" != "1" ]]; then
+    info "INSTALL_FONTS=0 — skipping system fonts."
+    return 0
+  fi
+
+  step "STEP 22e — Installing System Fonts (Inter Variable, Google Sans, Noto Sans + SF Pro alias)"
+  is_done "system-fonts" && { info "Already done — skipping."; return 0; }
+
+  local CACHE_F="${DOWNLOAD_DIR}/fonts"
+  local DEST_F="${SYSROOT}/System/Library/Fonts"
+  mkdir -p "${CACHE_F}" "${DEST_F}/Licenses" "${DEST_F}/Custom" \
+           "${SYSROOT}/usr/share/fonts/truetype" "${SYSROOT}/etc/fonts"
+
+  local GF_BASE="https://raw.githubusercontent.com/google/fonts/main/ofl"
+  local -a FONT_SPECS=(
+    "Inter-Variable.ttf|${GF_BASE}/inter/Inter%5Bopsz%2Cwght%5D.ttf"
+    "Inter-Variable-Italic.ttf|${GF_BASE}/inter/Inter-Italic%5Bopsz%2Cwght%5D.ttf"
+    "GoogleSans-Variable.ttf|${GF_BASE}/googlesans/GoogleSans%5BGRAD%2Copsz%2Cwght%5D.ttf"
+    "GoogleSans-Variable-Italic.ttf|${GF_BASE}/googlesans/GoogleSans-Italic%5BGRAD%2Copsz%2Cwght%5D.ttf"
+    "NotoSans-Variable.ttf|${GF_BASE}/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf"
+    "NotoSans-Variable-Italic.ttf|${GF_BASE}/notosans/NotoSans-Italic%5Bwdth%2Cwght%5D.ttf"
+    "Licenses/Inter-OFL.txt|${GF_BASE}/inter/OFL.txt"
+    "Licenses/GoogleSans-OFL.txt|${GF_BASE}/googlesans/OFL.txt"
+    "Licenses/NotoSans-OFL.txt|${GF_BASE}/notosans/OFL.txt"
+  )
+
+  mkdir -p "${CACHE_F}/Licenses"
+  for spec in "${FONT_SPECS[@]}"; do
+    local rel="${spec%%|*}"
+    local url="${spec#*|}"
+    local cached="${CACHE_F}/${rel}"
+    if [[ ! -s "${cached}" ]]; then
+      log "Downloading font asset: ${rel}"
+      wget -q --tries=3 --timeout=30 -O "${cached}.part" "${url}" \
+        && mv -f "${cached}.part" "${cached}" \
+        || die "Failed to download font asset: ${url}"
+    fi
+    cp -f "${cached}" "${DEST_F}/${rel}"
+  done
+
+  # Optional user-supplied fonts (e.g. licensed Apple SF Pro TTF/OTF via CUSTOM_FONTS_DIR)
+  if [[ -n "${CUSTOM_FONTS_DIR}" && -d "${CUSTOM_FONTS_DIR}" ]]; then
+    log "Copying user-supplied custom fonts from ${CUSTOM_FONTS_DIR}..."
+    find "${CUSTOM_FONTS_DIR}" -maxdepth 2 -type f \( -iname '*.ttf' -o -iname '*.otf' \) -exec cp -fv {} "${DEST_F}/Custom/" \;
+  fi
+
+  cat > "${DEST_F}/Custom/README.txt" << 'EOF'
+MochiOS Custom Fonts Directory (/System/Library/Fonts/Custom)
+=============================================================
+Bundled open-source SIL OFL-1.1 system fonts in /System/Library/Fonts:
+  - Inter Variable        (Inter-Variable.ttf, Inter-Variable-Italic.ttf)
+  - Google Sans           (GoogleSans-Variable.ttf, GoogleSans-Variable-Italic.ttf)
+  - Noto Sans             (NotoSans-Variable.ttf, NotoSans-Variable-Italic.ttf)
+
+San Francisco (SF Pro):
+  Apple's SF Pro font license does not permit redistributing SF-Pro font files
+  in a Linux ISO. By default, MochiOS configures fontconfig aliases mapping
+  "SF Pro", "SF Pro Display", "SF Pro Text", "San Francisco", and "-apple-system"
+  to Inter Variable -> Google Sans -> Noto Sans.
+
+  To use your own licensed Apple SF Pro font files, place SF-Pro.ttf (or
+  SF-Pro-Display-Regular.ttf / SF-Pro-Text-Regular.ttf) in this directory,
+  or set CUSTOM_FONTS_DIR=/path/to/fonts when running the build script.
+  mochi-desktop automatically detects and loads SF Pro when present.
+EOF
+
+  # Symlink into standard Linux /usr/share/fonts tree
+  ln -sfn /System/Library/Fonts "${SYSROOT}/usr/share/fonts/truetype/mochios"
+
+  # Write fontconfig local.conf (default sans-serif stack + SF Pro alias)
+  cat > "${SYSROOT}/etc/fonts/local.conf" << 'EOF'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <dir>/System/Library/Fonts</dir>
+  <dir>/System/Library/Fonts/Custom</dir>
+
+  <alias>
+    <family>sans-serif</family>
+    <prefer>
+      <family>Inter</family>
+      <family>Google Sans</family>
+      <family>Noto Sans</family>
+    </prefer>
+  </alias>
+
+  <alias>
+    <family>system-ui</family>
+    <prefer>
+      <family>Inter</family>
+      <family>Google Sans</family>
+      <family>Noto Sans</family>
+    </prefer>
+  </alias>
+
+  <!-- Map San Francisco / SF Pro names: prefers user-installed SF Pro, falls back to Inter -->
+  <alias><family>SF Pro</family><prefer><family>SF Pro</family><family>Inter</family><family>Google Sans</family><family>Noto Sans</family></prefer></alias>
+  <alias><family>SF Pro Display</family><prefer><family>SF Pro Display</family><family>SF Pro</family><family>Inter</family></prefer></alias>
+  <alias><family>SF Pro Text</family><prefer><family>SF Pro Text</family><family>SF Pro</family><family>Inter</family></prefer></alias>
+  <alias><family>San Francisco</family><prefer><family>SF Pro</family><family>Inter</family><family>Noto Sans</family></prefer></alias>
+  <alias><family>-apple-system</family><prefer><family>SF Pro</family><family>Inter</family><family>Google Sans</family><family>Noto Sans</family></prefer></alias>
+  <alias><family>BlinkMacSystemFont</family><prefer><family>SF Pro</family><family>Inter</family><family>Google Sans</family><family>Noto Sans</family></prefer></alias>
+</fontconfig>
+EOF
+  cp -f "${SYSROOT}/etc/fonts/local.conf" "${DEST_F}/fonts.conf"
+
+  log "System fonts installed ✓ ($(du -sh "${DEST_F}" | cut -f1))"
+  mark_done "system-fonts"
 }
 
 # =============================================================================
@@ -1818,6 +1935,7 @@ main() {
   run_step "22b-fastfetch"      step_fastfetch
   run_step "22c-linux-firmware" step_linux_firmware
   run_step "22d-mochi-desktop"  step_mochi_desktop
+  run_step "22e-system-fonts"   step_system_fonts
   run_step "23-finalize-layout" step_finalize_layout
   run_step "24-artifacts"       step_create_artifacts
   run_step "25-build-iso"       step_build_iso

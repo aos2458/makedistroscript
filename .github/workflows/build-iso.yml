@@ -160,6 +160,8 @@ jobs:
             xorriso -indev "${ISO_FILE}" -ls /System/Library/Kernel/Firmware | head -n 20
             xorriso -indev "${ISO_FILE}" -lsl /System/Library/Arch/Standard/firmware
           fi
+          xorriso -indev "${ISO_FILE}" -ls /System/Library/Fonts
+          xorriso -indev "${ISO_FILE}" -lsl /usr/share/fonts/truetype/mochios
 
           QEMU_BIN="qemu-system-x86_64"
           [[ "${{ inputs.arch }}" == "i686" ]] && QEMU_BIN="qemu-system-i386"
@@ -261,6 +263,10 @@ jobs:
           fi
           if ! printf '%s\n' "${CLEAN_LOG}" | grep -Eq "MOCHI_DESKTOP_READY ([1-9][0-9]{3}|[89][0-9]{2})x[0-9]{3,}@"; then
             echo "ERROR: mochi-desktop did not report real high-res MOCHI_DESKTOP_READY on hardware framebuffer!" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "font=Inter Variable"; then
+            echo "ERROR: mochi-desktop did not load TrueType system font (expected font=Inter Variable)!" >&2
             exit 1
           fi
           echo "${QEMU_BIN} live boot + fastfetch + mochi-desktop framebuffer smoke test PASSED ✓"
