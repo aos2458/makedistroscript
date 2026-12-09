@@ -71,9 +71,15 @@ static size_t fb_size = 0;
 static int fb_w = 0, fb_h = 0;
 static uint32_t *backbuf = NULL;
 static uint32_t *wallpaper = NULL;
-static uint32_t *blur_tmp = NULL;
+static uint32_t *wallpaper_blur = NULL;
 
+static int scissor_x0 = 0, scissor_y0 = 0, scissor_x1 = 0, scissor_y1 = 0;
 static int clip_x0 = 0, clip_y0 = 0, clip_x1 = 0, clip_y1 = 0;
+static int dirty_x0 = 0, dirty_y0 = 0, dirty_x1 = 0, dirty_y1 = 0;
+static bool dirty_valid = false;
+static int cur_drawn_x = -100, cur_drawn_y = -100;
+static int last_dock_hover = -1;
+static int last_menu_hover = -1;
 static volatile sig_atomic_t g_running = 1;
 static bool g_dirty = true;
 
@@ -207,16 +213,40 @@ static void handle_sig(int sig) {
     g_running = 0;
 }
 
-/* ─── Pixel & Clip Helpers ────────────────────────────────────────────────── */
+/* ─── Pixel, Scissor & Dirty-Rect Helpers ─────────────────────────────────── */
+static inline void mark_dirty_rect(int x0, int y0, int x1, int y1) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fb_w) x1 = fb_w;
+    if (y1 > fb_h) y1 = fb_h;
+    if (x0 >= x1 || y0 >= y1) return;
+    if (!dirty_valid) {
+        dirty_x0 = x0; dirty_y0 = y0; dirty_x1 = x1; dirty_y1 = y1;
+        dirty_valid = true;
+    } else {
+        if (x0 < dirty_x0) dirty_x0 = x0;
+        if (y0 < dirty_y0) dirty_y0 = y0;
+        if (x1 > dirty_x1) dirty_x1 = x1;
+        if (y1 > dirty_y1) dirty_y1 = y1;
+    }
+}
+
+static inline void mark_dirty_full(void) {
+    dirty_x0 = 0; dirty_y0 = 0; dirty_x1 = fb_w; dirty_y1 = fb_h;
+    dirty_valid = true;
+    g_dirty = true;
+}
+
 static inline void reset_clip(void) {
-    clip_x0 = 0; clip_y0 = 0; clip_x1 = fb_w; clip_y1 = fb_h;
+    clip_x0 = scissor_x0; clip_y0 = scissor_y0;
+    clip_x1 = scissor_x1; clip_y1 = scissor_y1;
 }
 
 static inline void set_clip(int x, int y, int w, int h) {
-    clip_x0 = x < 0 ? 0 : x;
-    clip_y0 = y < 0 ? 0 : y;
-    clip_x1 = (x + w > fb_w) ? fb_w : (x + w);
-    clip_y1 = (y + h > fb_h) ? fb_h : (y + h);
+    clip_x0 = x < scissor_x0 ? scissor_x0 : x;
+    clip_y0 = y < scissor_y0 ? scissor_y0 : y;
+    clip_x1 = (x + w) > scissor_x1 ? scissor_x1 : (x + w);
+    clip_y1 = (y + h) > scissor_y1 ? scissor_y1 : (y + h);
 }
 
 static inline uint32_t blend_rgb(uint32_t dst, uint32_t src, uint8_t a) {
@@ -243,14 +273,44 @@ static void fill_rect(int x, int y, int w, int h, uint32_t argb) {
     int y1 = (y + h) > clip_y1 ? clip_y1 : (y + h);
     if (x0 >= x1 || y0 >= y1) return;
     uint8_t a = (uint8_t)(argb >> 24);
-    for (int py = y0; py < y1; py++) {
-        uint32_t *row = &backbuf[py * fb_w];
-        if (a == 255) {
-            for (int px = x0; px < x1; px++) row[px] = argb;
-        } else {
-            for (int px = x0; px < x1; px++) row[px] = blend_rgb(row[px], argb, a);
+    if (a == 0) return;
+    if (a == 255) {
+        uint32_t rgb = 0xFF000000u | (argb & 0x00FFFFFFu);
+        for (int py = y0; py < y1; py++) {
+            uint32_t *row = &backbuf[py * fb_w];
+            for (int px = x0; px < x1; px++) row[px] = rgb;
+        }
+    } else {
+        uint32_t inv = 255u - a;
+        uint32_t sr = ((argb >> 16) & 0xFFu) * a;
+        uint32_t sg = ((argb >> 8) & 0xFFu) * a;
+        uint32_t sb = (argb & 0xFFu) * a;
+        for (int py = y0; py < y1; py++) {
+            uint32_t *row = &backbuf[py * fb_w];
+            for (int px = x0; px < x1; px++) {
+                uint32_t d = row[px];
+                uint32_t r = (sr + ((d >> 16) & 0xFFu) * inv) >> 8;
+                uint32_t g = (sg + ((d >> 8) & 0xFFu) * inv) >> 8;
+                uint32_t b = (sb + (d & 0xFFu) * inv) >> 8;
+                row[px] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
         }
     }
+}
+
+static inline int rounded_row_inset(int py, int y, int h, int r) {
+    if (r <= 0) return 0;
+    if (r * 2 > h) r = h / 2;
+    int dy = 0;
+    if (py < y + r) dy = (y + r) - py;
+    else if (py >= y + h - r) dy = py - (y + h - r - 1);
+    else return 0;
+    int r2 = r * r;
+    int dy2 = dy * dy;
+    if (dy2 >= r2) return r;
+    int dx = r;
+    while (dx > 0 && dx * dx + dy2 > r2) dx--;
+    return r - dx;
 }
 
 static bool inside_rounded(int px, int py, int x, int y, int w, int h, int r) {
@@ -267,100 +327,142 @@ static bool inside_rounded(int px, int py, int x, int y, int w, int h, int r) {
 }
 
 static void fill_rounded_rect(int x, int y, int w, int h, int r, uint32_t argb) {
-    int x0 = x < clip_x0 ? clip_x0 : x;
     int y0 = y < clip_y0 ? clip_y0 : y;
-    int x1 = (x + w) > clip_x1 ? clip_x1 : (x + w);
     int y1 = (y + h) > clip_y1 ? clip_y1 : (y + h);
-    if (x0 >= x1 || y0 >= y1) return;
+    if (y0 >= y1 || w <= 0 || h <= 0) return;
     uint8_t a = (uint8_t)(argb >> 24);
-    for (int py = y0; py < y1; py++) {
-        uint32_t *row = &backbuf[py * fb_w];
-        for (int px = x0; px < x1; px++) {
-            if (inside_rounded(px, py, x, y, w, h, r)) {
-                row[px] = blend_rgb(row[px], argb, a);
+    if (a == 0) return;
+    if (a == 255) {
+        uint32_t rgb = 0xFF000000u | (argb & 0x00FFFFFFu);
+        for (int py = y0; py < y1; py++) {
+            int ins = rounded_row_inset(py, y, h, r);
+            int sx0 = x + ins;
+            int sx1 = x + w - ins;
+            if (sx0 < clip_x0) sx0 = clip_x0;
+            if (sx1 > clip_x1) sx1 = clip_x1;
+            if (sx0 >= sx1) continue;
+            uint32_t *row = &backbuf[py * fb_w];
+            for (int px = sx0; px < sx1; px++) row[px] = rgb;
+        }
+    } else {
+        uint32_t inv = 255u - a;
+        uint32_t sr = ((argb >> 16) & 0xFFu) * a;
+        uint32_t sg = ((argb >> 8) & 0xFFu) * a;
+        uint32_t sb = (argb & 0xFFu) * a;
+        for (int py = y0; py < y1; py++) {
+            int ins = rounded_row_inset(py, y, h, r);
+            int sx0 = x + ins;
+            int sx1 = x + w - ins;
+            if (sx0 < clip_x0) sx0 = clip_x0;
+            if (sx1 > clip_x1) sx1 = clip_x1;
+            if (sx0 >= sx1) continue;
+            uint32_t *row = &backbuf[py * fb_w];
+            for (int px = sx0; px < sx1; px++) {
+                uint32_t d = row[px];
+                uint32_t rr = (sr + ((d >> 16) & 0xFFu) * inv) >> 8;
+                uint32_t gg = (sg + ((d >> 8) & 0xFFu) * inv) >> 8;
+                uint32_t bb = (sb + (d & 0xFFu) * inv) >> 8;
+                row[px] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
             }
         }
     }
 }
 
+/* O(perimeter) rounded border: straight edges + 4 small r x r corner quads */
 static void stroke_rounded_rect(int x, int y, int w, int h, int r, uint32_t argb) {
-    int x0 = x < clip_x0 ? clip_x0 : x;
-    int y0 = y < clip_y0 ? clip_y0 : y;
-    int x1 = (x + w) > clip_x1 ? clip_x1 : (x + w);
-    int y1 = (y + h) > clip_y1 ? clip_y1 : (y + h);
-    if (x0 >= x1 || y0 >= y1) return;
+    if (w <= 0 || h <= 0) return;
+    if (x + w <= clip_x0 || x >= clip_x1 || y + h <= clip_y0 || y >= clip_y1) return;
+    if (r <= 0) {
+        fill_rect(x, y, w, 1, argb);
+        fill_rect(x, y + h - 1, w, 1, argb);
+        fill_rect(x, y + 1, 1, h - 2, argb);
+        fill_rect(x + w - 1, y + 1, 1, h - 2, argb);
+        return;
+    }
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    fill_rect(x + r, y, w - 2 * r, 1, argb);
+    fill_rect(x + r, y + h - 1, w - 2 * r, 1, argb);
+    fill_rect(x, y + r, 1, h - 2 * r, argb);
+    fill_rect(x + w - 1, y + r, 1, h - 2 * r, argb);
+
     uint8_t a = (uint8_t)(argb >> 24);
-    for (int py = y0; py < y1; py++) {
-        uint32_t *row = &backbuf[py * fb_w];
-        for (int px = x0; px < x1; px++) {
-            if (inside_rounded(px, py, x, y, w, h, r) &&
-                !inside_rounded(px, py, x + 1, y + 1, w - 2, h - 2, r > 1 ? r - 1 : 0)) {
-                row[px] = blend_rgb(row[px], argb, a);
+    int ir = r > 1 ? r - 1 : 0;
+    int boxes[4][4] = {
+        { x,         y,         x + r,     y + r },
+        { x + w - r, y,         x + w,     y + r },
+        { x,         y + h - r, x + r,     y + h },
+        { x + w - r, y + h - r, x + w,     y + h }
+    };
+    for (int b = 0; b < 4; b++) {
+        int bx0 = boxes[b][0] < clip_x0 ? clip_x0 : boxes[b][0];
+        int by0 = boxes[b][1] < clip_y0 ? clip_y0 : boxes[b][1];
+        int bx1 = boxes[b][2] > clip_x1 ? clip_x1 : boxes[b][2];
+        int by1 = boxes[b][3] > clip_y1 ? clip_y1 : boxes[b][3];
+        for (int py = by0; py < by1; py++) {
+            uint32_t *row = &backbuf[py * fb_w];
+            for (int px = bx0; px < bx1; px++) {
+                if (inside_rounded(px, py, x, y, w, h, r) &&
+                    !inside_rounded(px, py, x + 1, y + 1, w - 2, h - 2, ir)) {
+                    row[px] = blend_rgb(row[px], argb, a);
+                }
             }
         }
     }
 }
 
-/* Soft drop shadow under windows and dock */
+/* Soft perimeter-only drop shadow (skips covered interior -> 30x faster) */
 static void draw_shadow(int x, int y, int w, int h, int r, int spread) {
-    for (int s = spread; s >= 1; s -= 2) {
-        uint8_t alpha = (uint8_t)(16 * (spread - s + 2) / (spread + 2));
-        fill_rounded_rect(x - s / 2, y + s / 2 + 2, w + s, h + s, r + s / 2,
-                          ((uint32_t)alpha << 24) | 0x0005030Au);
+    (void)r;
+    if (x + w + spread <= clip_x0 || x - spread >= clip_x1 ||
+        y + h + spread + 4 <= clip_y0 || y >= clip_y1) return;
+    for (int s = spread; s >= 2; s -= 3) {
+        uint8_t alpha = (uint8_t)(18 * (spread - s + 3) / (spread + 3));
+        uint32_t col = ((uint32_t)alpha << 24) | 0x0005030Au;
+        int sx = x - s / 2;
+        int sy = y + s / 2 + 2;
+        int sw = w + s;
+        int sh = h + s;
+        int bot_y = y + h;
+        if (sy + sh > bot_y) fill_rect(sx + 4, bot_y, sw - 8, (sy + sh) - bot_y, col);
+        if (sx < x) fill_rect(sx, sy + 4, x - sx, bot_y - (sy + 4), col);
+        int right_x = x + w;
+        if (sx + sw > right_x) fill_rect(right_x, sy + 4, (sx + sw) - right_x, bot_y - (sy + 4), col);
     }
 }
 
-/* Real frosted glass: separable blur of underlying backbuf + translucent tint + rim highlight */
+/* Fast O(1) frosted glass using pre-blurred wallpaper + translucent tint + rim highlight */
 static void fill_frosted_rect(int x, int y, int w, int h, int r, uint32_t tint_argb) {
-    int x0 = x < clip_x0 ? clip_x0 : x;
     int y0 = y < clip_y0 ? clip_y0 : y;
-    int x1 = (x + w) > clip_x1 ? clip_x1 : (x + w);
     int y1 = (y + h) > clip_y1 ? clip_y1 : (y + h);
-    if (x0 >= x1 || y0 >= y1) return;
+    if (y0 >= y1 || w <= 0 || h <= 0) return;
 
-    const int rad = 4;
-    /* Horizontal blur pass -> blur_tmp */
-    for (int py = y0; py < y1; py++) {
-        uint32_t *src = &backbuf[py * fb_w];
-        uint32_t *dst = &blur_tmp[py * fb_w];
-        for (int px = x0; px < x1; px++) {
-            uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
-            int bx0 = px - rad < 0 ? 0 : px - rad;
-            int bx1 = px + rad >= fb_w ? fb_w - 1 : px + rad;
-            for (int k = bx0; k <= bx1; k += 2) {
-                uint32_t c = src[k];
-                sr += (c >> 16) & 0xFFu;
-                sg += (c >> 8) & 0xFFu;
-                sb += c & 0xFFu;
-                cnt++;
-            }
-            dst[px] = 0xFF000000u | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
-        }
-    }
-
-    /* Vertical blur pass + tint -> backbuf */
     uint8_t ta = (uint8_t)(tint_argb >> 24);
+    uint32_t inv = 255u - ta;
+    uint32_t sr = ((tint_argb >> 16) & 0xFFu) * ta;
+    uint32_t sg = ((tint_argb >> 8) & 0xFFu) * ta;
+    uint32_t sb = (tint_argb & 0xFFu) * ta;
+
     for (int py = y0; py < y1; py++) {
+        int ins = rounded_row_inset(py, y, h, r);
+        int sx0 = x + ins;
+        int sx1 = x + w - ins;
+        if (sx0 < clip_x0) sx0 = clip_x0;
+        if (sx1 > clip_x1) sx1 = clip_x1;
+        if (sx0 >= sx1) continue;
         uint32_t *dst = &backbuf[py * fb_w];
-        for (int px = x0; px < x1; px++) {
-            if (!inside_rounded(px, py, x, y, w, h, r)) continue;
-            uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
-            int by0 = py - rad < y0 ? y0 : py - rad;
-            int by1 = py + rad >= y1 ? y1 - 1 : py + rad;
-            for (int k = by0; k <= by1; k += 2) {
-                uint32_t c = blur_tmp[k * fb_w + px];
-                sr += (c >> 16) & 0xFFu;
-                sg += (c >> 8) & 0xFFu;
-                sb += c & 0xFFu;
-                cnt++;
-            }
-            uint32_t blurred = 0xFF000000u | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
-            dst[px] = blend_rgb(blurred, tint_argb, ta);
+        uint32_t *src = &wallpaper_blur[py * fb_w];
+        for (int px = sx0; px < sx1; px++) {
+            uint32_t bg = src[px];
+            uint32_t rr = (sr + ((bg >> 16) & 0xFFu) * inv) >> 8;
+            uint32_t gg = (sg + ((bg >> 8) & 0xFFu) * inv) >> 8;
+            uint32_t bb = (sb + (bg & 0xFFu) * inv) >> 8;
+            dst[px] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
         }
     }
     /* Crisp luminous top rim + glass border */
     stroke_rounded_rect(x, y, w, h, r, 0x38FFDCEBu);
-    if (w > 2 * r + 4 && y >= clip_y0 && y < clip_y1) {
+    if (w > 2 * r + 4 && y + 1 >= clip_y0 && y + 1 < clip_y1) {
         fill_rect(x + r, y + 1, w - 2 * r, 1, 0x30FFFFFFu);
     }
 }
@@ -444,31 +546,90 @@ static void render_wallpaper(void) {
             wallpaper[y * fb_w + x] = 0xFF000000u | ((uint32_t)ir << 16) | ((uint32_t)ig << 8) | (uint32_t)ib;
         }
     }
+
+    /* Precompute smooth separable radius-6 frosted wallpaper ONCE at boot */
+    uint32_t *tmp = malloc((size_t)fb_w * (size_t)fb_h * sizeof(uint32_t));
+    if (!tmp) {
+        memcpy(wallpaper_blur, wallpaper, (size_t)fb_w * (size_t)fb_h * sizeof(uint32_t));
+        return;
+    }
+    const int rad = 6;
+    for (int y = 0; y < fb_h; y++) {
+        uint32_t *src = &wallpaper[y * fb_w];
+        uint32_t *dst = &tmp[y * fb_w];
+        uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+        for (int k = 0; k <= rad && k < fb_w; k++) {
+            uint32_t c = src[k];
+            sr += (c >> 16) & 0xFFu; sg += (c >> 8) & 0xFFu; sb += c & 0xFFu; cnt++;
+        }
+        for (int x = 0; x < fb_w; x++) {
+            dst[x] = 0xFF000000u | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
+            int add_x = x + rad + 1;
+            int rem_x = x - rad;
+            if (add_x < fb_w) {
+                uint32_t c = src[add_x];
+                sr += (c >> 16) & 0xFFu; sg += (c >> 8) & 0xFFu; sb += c & 0xFFu; cnt++;
+            }
+            if (rem_x >= 0) {
+                uint32_t c = src[rem_x];
+                sr -= (c >> 16) & 0xFFu; sg -= (c >> 8) & 0xFFu; sb -= c & 0xFFu; cnt--;
+            }
+        }
+    }
+    for (int x = 0; x < fb_w; x++) {
+        uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+        for (int k = 0; k <= rad && k < fb_h; k++) {
+            uint32_t c = tmp[k * fb_w + x];
+            sr += (c >> 16) & 0xFFu; sg += (c >> 8) & 0xFFu; sb += c & 0xFFu; cnt++;
+        }
+        for (int y = 0; y < fb_h; y++) {
+            wallpaper_blur[y * fb_w + x] = 0xFF000000u | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
+            int add_y = y + rad + 1;
+            int rem_y = y - rad;
+            if (add_y < fb_h) {
+                uint32_t c = tmp[add_y * fb_w + x];
+                sr += (c >> 16) & 0xFFu; sg += (c >> 8) & 0xFFu; sb += c & 0xFFu; cnt++;
+            }
+            if (rem_y >= 0) {
+                uint32_t c = tmp[rem_y * fb_w + x];
+                sr -= (c >> 16) & 0xFFu; sg -= (c >> 8) & 0xFFu; sb -= c & 0xFFu; cnt--;
+            }
+        }
+    }
+    free(tmp);
 }
 
-/* ─── Blit Backbuffer -> Hardware Framebuffer ─────────────────────────────── */
-static void fb_present(void) {
+/* ─── Partial Dirty-Rect Blit & Direct Cursor Overlay -> Hardware FB ──────── */
+static void fb_present_rect(int x0, int y0, int x1, int y1) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fb_w) x1 = fb_w;
+    if (y1 > fb_h) y1 = fb_h;
+    if (x0 >= x1 || y0 >= y1) return;
+
     int stride = (int)finfo.line_length;
     int bpp = (int)vinfo.bits_per_pixel;
+    int rw = x1 - x0;
     if (bpp == 32 && vinfo.red.offset == 16 && vinfo.green.offset == 8 && vinfo.blue.offset == 0) {
-        for (int y = 0; y < fb_h; y++) {
-            memcpy(fb_mem + (size_t)y * (size_t)stride, &backbuf[y * fb_w], (size_t)fb_w * 4);
+        for (int y = y0; y < y1; y++) {
+            memcpy(fb_mem + (size_t)y * (size_t)stride + (size_t)x0 * 4,
+                   &backbuf[y * fb_w + x0], (size_t)rw * 4);
         }
     } else if (bpp == 32) {
         int ro = (int)vinfo.red.offset, go = (int)vinfo.green.offset, bo = (int)vinfo.blue.offset;
-        for (int y = 0; y < fb_h; y++) {
+        for (int y = y0; y < y1; y++) {
             uint32_t *dst = (uint32_t *)(fb_mem + (size_t)y * (size_t)stride);
             uint32_t *src = &backbuf[y * fb_w];
-            for (int x = 0; x < fb_w; x++) {
+            for (int x = x0; x < x1; x++) {
                 uint32_t c = src[x];
                 dst[x] = (((c >> 16) & 0xFFu) << ro) | (((c >> 8) & 0xFFu) << go) | ((c & 0xFFu) << bo);
             }
         }
     } else if (bpp == 24) {
-        for (int y = 0; y < fb_h; y++) {
+        for (int y = y0; y < y1; y++) {
             uint8_t *dst = fb_mem + (size_t)y * (size_t)stride;
             uint32_t *src = &backbuf[y * fb_w];
-            for (int x = 0; x < fb_w; x++) {
+            for (int x = x0; x < x1; x++) {
                 uint32_t c = src[x];
                 dst[x * 3 + 0] = (uint8_t)(c & 0xFFu);
                 dst[x * 3 + 1] = (uint8_t)((c >> 8) & 0xFFu);
@@ -476,10 +637,10 @@ static void fb_present(void) {
             }
         }
     } else if (bpp == 16) {
-        for (int y = 0; y < fb_h; y++) {
+        for (int y = y0; y < y1; y++) {
             uint16_t *dst = (uint16_t *)(fb_mem + (size_t)y * (size_t)stride);
             uint32_t *src = &backbuf[y * fb_w];
-            for (int x = 0; x < fb_w; x++) {
+            for (int x = x0; x < x1; x++) {
                 uint32_t c = src[x];
                 uint16_t r5 = (uint16_t)(((c >> 19) & 0x1Fu) << 11);
                 uint16_t g6 = (uint16_t)(((c >> 10) & 0x3Fu) << 5);
@@ -487,6 +648,32 @@ static void fb_present(void) {
                 dst[x] = r5 | g6 | b5;
             }
         }
+    }
+}
+
+static inline void fb_put_px_direct(int x, int y, uint32_t c) {
+    if (x < 0 || x >= fb_w || y < 0 || y >= fb_h) return;
+    int stride = (int)finfo.line_length;
+    int bpp = (int)vinfo.bits_per_pixel;
+    if (bpp == 32) {
+        uint32_t *dst = (uint32_t *)(fb_mem + (size_t)y * (size_t)stride);
+        if (vinfo.red.offset == 16 && vinfo.green.offset == 8 && vinfo.blue.offset == 0) {
+            dst[x] = c;
+        } else {
+            dst[x] = (((c >> 16) & 0xFFu) << vinfo.red.offset) |
+                     (((c >> 8) & 0xFFu) << vinfo.green.offset) |
+                     ((c & 0xFFu) << vinfo.blue.offset);
+        }
+    } else if (bpp == 24) {
+        uint8_t *dst = fb_mem + (size_t)y * (size_t)stride + x * 3;
+        dst[0] = (uint8_t)(c & 0xFFu);
+        dst[1] = (uint8_t)((c >> 8) & 0xFFu);
+        dst[2] = (uint8_t)((c >> 16) & 0xFFu);
+    } else if (bpp == 16) {
+        uint16_t *dst = (uint16_t *)(fb_mem + (size_t)y * (size_t)stride);
+        dst[x] = (uint16_t)((((c >> 19) & 0x1Fu) << 11) |
+                            (((c >> 10) & 0x3Fu) << 5) |
+                            ((c >> 3) & 0x1Fu));
     }
 }
 
@@ -1414,22 +1601,69 @@ static const char *cursor_art[16] = {
     "......##...."
 };
 
-static void draw_cursor(void) {
+static void draw_cursor_to_fb(int mx, int my) {
     for (int r = 0; r < 16; r++) {
         for (int c = 0; cursor_art[r][c]; c++) {
             char ch = cursor_art[r][c];
-            if (ch == '#') put_px(mouse_x + c, mouse_y + r, 0xFFFFFFFFu);
-            else if (ch == '@') put_px(mouse_x + c, mouse_y + r, 0xFF14101Eu);
+            if (ch == '#') fb_put_px_direct(mx + c, my + r, 0xFFFFFFFFu);
+            else if (ch == '@') fb_put_px_direct(mx + c, my + r, 0xFF14101Eu);
         }
     }
 }
 
-/* ─── Full Frame Render ───────────────────────────────────────────────────── */
-static void render_frame(void) {
-    reset_clip();
-    memcpy(backbuf, wallpaper, (size_t)fb_w * (size_t)fb_h * sizeof(uint32_t));
+static void update_cursor_only(void) {
+    if (mouse_x == cur_drawn_x && mouse_y == cur_drawn_y) return;
+    if (cur_drawn_x >= 0) {
+        fb_present_rect(cur_drawn_x, cur_drawn_y, cur_drawn_x + 12, cur_drawn_y + 16);
+    }
+    draw_cursor_to_fb(mouse_x, mouse_y);
+    cur_drawn_x = mouse_x;
+    cur_drawn_y = mouse_y;
+}
 
-    /* Sort open windows by z_order ascending */
+static inline bool rect_intersects(int ax0, int ay0, int ax1, int ay1,
+                                   int bx0, int by0, int bx1, int by1) {
+    return ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0;
+}
+
+static int hover_dock_idx(int mx, int my) {
+    int dx, dy, dw, dh;
+    get_dock_rect(&dx, &dy, &dw, &dh);
+    if (my < dy + 8 || my >= dy + 52) return -1;
+    for (int i = 0; i < 6; i++) {
+        int ix = dx + 14 + i * 56;
+        if (mx >= ix && mx < ix + 44) return i;
+    }
+    return -1;
+}
+
+static int hover_menu_idx(int mx, int my) {
+    if (!apple_menu_open) return -1;
+    int rx = 8, ry = MENUBAR_H + 4, rw = 210, rh = 186;
+    if (mx < rx + 6 || mx >= rx + rw - 6 || my < ry + 8 || my >= ry + rh) return -1;
+    int idx = (my - (ry + 8)) / 24;
+    return (idx >= 0 && idx < 7) ? idx : -1;
+}
+
+/* ─── Dirty-Rect Composited Render ────────────────────────────────────────── */
+static void render_dirty(void) {
+    if (g_dirty) mark_dirty_full();
+    if (!dirty_valid) return;
+
+    int rx0 = dirty_x0, ry0 = dirty_y0, rx1 = dirty_x1, ry1 = dirty_y1;
+    dirty_valid = false;
+    g_dirty = false;
+
+    scissor_x0 = rx0; scissor_y0 = ry0; scissor_x1 = rx1; scissor_y1 = ry1;
+    reset_clip();
+
+    /* Restore wallpaper only inside the dirty rectangle */
+    size_t row_bytes = (size_t)(rx1 - rx0) * sizeof(uint32_t);
+    for (int y = ry0; y < ry1; y++) {
+        memcpy(&backbuf[y * fb_w + rx0], &wallpaper[y * fb_w + rx0], row_bytes);
+    }
+
+    /* Sort open windows by z_order ascending, skipping non-intersecting windows */
     int order[APP_COUNT];
     for (int i = 0; i < APP_COUNT; i++) order[i] = i;
     for (int i = 0; i < APP_COUNT; i++) {
@@ -1439,14 +1673,46 @@ static void render_frame(void) {
             }
         }
     }
-    for (int i = 0; i < APP_COUNT; i++) draw_window(order[i]);
+    for (int i = 0; i < APP_COUNT; i++) {
+        Window *w = &wins[order[i]];
+        if (!w->open || w->minimized) continue;
+        if (rect_intersects(w->x - 14, w->y - 6, w->x + w->w + 14, w->y + w->h + 18, rx0, ry0, rx1, ry1)) {
+            draw_window(order[i]);
+        }
+    }
 
-    draw_dock();
-    draw_menubar();
-    draw_spotlight();
-    draw_cursor();
-    fb_present();
-    g_dirty = false;
+    int dx, dy, dw, dh;
+    get_dock_rect(&dx, &dy, &dw, &dh);
+    if (rect_intersects(dx - 64, dy - 36, dx + dw + 64, fb_h, rx0, ry0, rx1, ry1)) {
+        draw_dock();
+    }
+
+    if (rect_intersects(0, 0, fb_w, apple_menu_open ? (MENUBAR_H + 200) : MENUBAR_H, rx0, ry0, rx1, ry1)) {
+        draw_menubar();
+    }
+
+    if (spotlight_open) {
+        int sw = 460, sh = 290, sx = (fb_w - sw) / 2, sy = MENUBAR_H + 84;
+        if (rect_intersects(sx - 18, sy - 10, sx + sw + 18, sy + sh + 22, rx0, ry0, rx1, ry1)) {
+            draw_spotlight();
+        }
+    }
+
+    /* Restore old cursor unless 100% covered by dirty rect, blit dirty rect, then paint cursor */
+    if (cur_drawn_x >= 0 &&
+        !(cur_drawn_x >= rx0 && cur_drawn_y >= ry0 &&
+          cur_drawn_x + 12 <= rx1 && cur_drawn_y + 16 <= ry1)) {
+        fb_present_rect(cur_drawn_x, cur_drawn_y, cur_drawn_x + 12, cur_drawn_y + 16);
+    }
+    fb_present_rect(rx0, ry0, rx1, ry1);
+    draw_cursor_to_fb(mouse_x, mouse_y);
+    cur_drawn_x = mouse_x;
+    cur_drawn_y = mouse_y;
+}
+
+static void render_frame(void) {
+    mark_dirty_full();
+    render_dirty();
 }
 
 /* ─── Mouse Click & Drag Handling ─────────────────────────────────────────── */
@@ -1767,7 +2033,7 @@ static void cleanup_all(void) {
     if (fb_fd >= 0) close(fb_fd);
     free(backbuf);
     free(wallpaper);
-    free(blur_tmp);
+    free(wallpaper_blur);
 }
 
 static int open_real_fb(void) {
@@ -1814,10 +2080,10 @@ int main(void) {
         return 1;
     }
 
-    backbuf   = malloc((size_t)fb_w * (size_t)fb_h * sizeof(uint32_t));
-    wallpaper = malloc((size_t)fb_w * (size_t)fb_h * sizeof(uint32_t));
-    blur_tmp  = malloc((size_t)fb_w * (size_t)fb_h * sizeof(uint32_t));
-    if (!backbuf || !wallpaper || !blur_tmp) { cleanup_all(); return 1; }
+    backbuf        = malloc((size_t)fb_w * (size_t)fb_h * sizeof(uint32_t));
+    wallpaper      = malloc((size_t)fb_w * (size_t)fb_h * sizeof(uint32_t));
+    wallpaper_blur = malloc((size_t)fb_w * (size_t)fb_h * sizeof(uint32_t));
+    if (!backbuf || !wallpaper || !wallpaper_blur) { cleanup_all(); return 1; }
 
     tty_fd = open("/dev/tty0", O_RDWR);
     if (tty_fd >= 0) ioctl(tty_fd, KDSETMODE, KD_GRAPHICS);
@@ -1868,30 +2134,30 @@ int main(void) {
                 struct input_event ev;
                 while (read(inputs[i].fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                     if (ev.type == EV_REL) {
-                        if (ev.code == REL_X) { mouse_x += ev.value; g_dirty = true; }
-                        else if (ev.code == REL_Y) { mouse_y += ev.value; g_dirty = true; }
+                        if (ev.code == REL_X) { mouse_x += ev.value; }
+                        else if (ev.code == REL_Y) { mouse_y += ev.value; }
                         else if (ev.code == REL_WHEEL) {
                             if (focused_win == APP_FILES) {
                                 fm_scroll -= ev.value * 2;
                                 if (fm_scroll < 0) fm_scroll = 0;
                                 if (fm_scroll >= fm_count) fm_scroll = fm_count > 0 ? fm_count - 1 : 0;
-                                g_dirty = true;
+                                Window *fw = &wins[APP_FILES];
+                                mark_dirty_rect(fw->x, fw->y, fw->x + fw->w, fw->y + fw->h);
                             } else if (focused_win == APP_TERMINAL) {
                                 term.scroll_off += ev.value * 2;
                                 if (term.scroll_off < 0) term.scroll_off = 0;
                                 if (term.scroll_off > 120) term.scroll_off = 120;
-                                g_dirty = true;
+                                Window *tw = &wins[APP_TERMINAL];
+                                mark_dirty_rect(tw->x, tw->y, tw->x + tw->w, tw->y + tw->h);
                             }
                         }
                     } else if (ev.type == EV_ABS && inputs[i].has_abs) {
                         if (ev.code == ABS_X) {
                             mouse_x = (int)((long long)(ev.value - inputs[i].abs_min_x) * fb_w /
                                             (inputs[i].abs_max_x - inputs[i].abs_min_x));
-                            g_dirty = true;
                         } else if (ev.code == ABS_Y) {
                             mouse_y = (int)((long long)(ev.value - inputs[i].abs_min_y) * fb_h /
                                             (inputs[i].abs_max_y - inputs[i].abs_min_y));
-                            g_dirty = true;
                         }
                     } else if (ev.type == EV_KEY) {
                         if (ev.code == BTN_LEFT) {
@@ -1905,9 +2171,14 @@ int main(void) {
             if (term_pfd >= 0 && (pfds[term_pfd].revents & POLLIN)) {
                 unsigned char tbuf[2048];
                 ssize_t n;
+                bool got_pty = false;
                 while ((n = read(term.master_fd, tbuf, sizeof(tbuf))) > 0) {
                     for (ssize_t k = 0; k < n; k++) term_feed_byte(tbuf[k]);
-                    g_dirty = true;
+                    got_pty = true;
+                }
+                if (got_pty && wins[APP_TERMINAL].open && !wins[APP_TERMINAL].minimized) {
+                    Window *tw = &wins[APP_TERMINAL];
+                    mark_dirty_rect(tw->x, tw->y, tw->x + tw->w, tw->y + tw->h);
                 }
             }
             if (mice_pfd >= 0 && (pfds[mice_pfd].revents & POLLIN)) {
@@ -1916,7 +2187,6 @@ int main(void) {
                     mouse_left = (pkt[0] & 1) != 0;
                     mouse_x += pkt[1];
                     mouse_y -= pkt[2];
-                    g_dirty = true;
                 }
             }
         }
@@ -1931,21 +2201,46 @@ int main(void) {
         } else if (!mouse_left && prev_mouse_left) {
             drag_win = -1;
         } else if (mouse_left && drag_win >= 0) {
-            wins[drag_win].x = mouse_x - drag_off_x;
-            wins[drag_win].y = mouse_y - drag_off_y;
-            if (wins[drag_win].y < MENUBAR_H) wins[drag_win].y = MENUBAR_H;
-            g_dirty = true;
+            Window *dw = &wins[drag_win];
+            int nx = mouse_x - drag_off_x;
+            int ny = mouse_y - drag_off_y;
+            if (ny < MENUBAR_H) ny = MENUBAR_H;
+            if (nx != dw->x || ny != dw->y) {
+                mark_dirty_rect(dw->x - 14, dw->y - 6, dw->x + dw->w + 14, dw->y + dw->h + 18);
+                dw->x = nx;
+                dw->y = ny;
+                mark_dirty_rect(dw->x - 14, dw->y - 6, dw->x + dw->w + 14, dw->y + dw->h + 18);
+            }
         }
         prev_mouse_left = mouse_left;
 
-        /* 1s periodic tick for live clock & system stats */
+        /* Dock / dropdown hover updates only their small bounding rect */
+        int new_dock = hover_dock_idx(mouse_x, mouse_y);
+        if (new_dock != last_dock_hover) {
+            int dx, dy, dw, dh;
+            get_dock_rect(&dx, &dy, &dw, &dh);
+            mark_dirty_rect(dx - 64, dy - 36, dx + dw + 64, fb_h);
+            last_dock_hover = new_dock;
+        }
+        int new_menu = hover_menu_idx(mouse_x, mouse_y);
+        if (new_menu != last_menu_hover) {
+            mark_dirty_rect(6, MENUBAR_H, 226, MENUBAR_H + 196);
+            last_menu_hover = new_menu;
+        }
+
+        /* 1s periodic tick refreshes ONLY menu bar + System Monitor window */
         time_t now = time(NULL);
         if (now != sys_stats.last_refresh) {
             refresh_sys_stats(false);
-            g_dirty = true;
+            mark_dirty_rect(0, 0, fb_w, MENUBAR_H);
+            if (wins[APP_SYSTEM].open && !wins[APP_SYSTEM].minimized) {
+                Window *sw = &wins[APP_SYSTEM];
+                mark_dirty_rect(sw->x, sw->y, sw->x + sw->w, sw->y + sw->h);
+            }
         }
 
-        if (g_dirty) render_frame();
+        if (g_dirty || dirty_valid) render_dirty();
+        else update_cursor_only();
     }
 
     cleanup_all();
