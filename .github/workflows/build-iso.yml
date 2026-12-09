@@ -102,7 +102,7 @@ jobs:
             patch help2man autoconf automake libtool diffutils file \
             cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-efi-ia32-bin grub-common \
             ncurses-bin util-linux libelf-dev libssl-dev parallel rdfind qemu-system-x86 \
-            glslang-tools libegl-dev libgles2-dev
+            glslang-tools libegl-dev libgles-dev
 
       - name: Validate GLSL shaders (glslangValidator) and compile-check mochi-glsl-host
         run: |
