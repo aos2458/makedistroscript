@@ -101,7 +101,17 @@ jobs:
             xz-utils zstd lzip rsync git ccache \
             patch help2man autoconf automake libtool diffutils file \
             cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-efi-ia32-bin grub-common \
-            ncurses-bin util-linux libelf-dev libssl-dev parallel rdfind qemu-system-x86
+            ncurses-bin util-linux libelf-dev libssl-dev parallel rdfind qemu-system-x86 \
+            glslang-tools libegl-dev libgles2-dev
+
+      - name: Validate GLSL shaders (glslangValidator) and compile-check mochi-glsl-host
+        run: |
+          glslangValidator -S vert desktop/shaders/quad.vert.glsl
+          glslangValidator -S frag desktop/shaders/wallpaper.frag.glsl
+          glslangValidator -S frag desktop/shaders/kawase_blur.frag.glsl
+          glslangValidator -S frag desktop/shaders/liquid_glass.frag.glsl
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -o /tmp/mochi-glsl-host-check desktop/mochi-glsl-host.c -lEGL -lGLESv2 -lm
+          rm -f /tmp/mochi-glsl-host-check
 
       - name: Restore downloaded source tarballs cache
         id: cache-distfiles
@@ -162,6 +172,8 @@ jobs:
           fi
           xorriso -indev "${ISO_FILE}" -ls /System/Library/Fonts
           xorriso -indev "${ISO_FILE}" -lsl /usr/share/fonts/truetype/mochios
+          xorriso -indev "${ISO_FILE}" -ls /System/Library/Shaders
+          xorriso -indev "${ISO_FILE}" -lsl /usr/share/mochi-desktop/shaders
 
           QEMU_BIN="qemu-system-x86_64"
           [[ "${{ inputs.arch }}" == "i686" ]] && QEMU_BIN="qemu-system-i386"
@@ -267,6 +279,10 @@ jobs:
           fi
           if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "font=Inter Variable"; then
             echo "ERROR: mochi-desktop did not load TrueType system font (expected font=Inter Variable)!" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "shader=liquid_glass.frag.glsl"; then
+            echo "ERROR: mochi-desktop did not load /System/Library/Shaders/liquid_glass.frag.glsl!" >&2
             exit 1
           fi
           echo "${QEMU_BIN} live boot + fastfetch + mochi-desktop framebuffer smoke test PASSED ✓"

@@ -925,7 +925,16 @@ step_mochi_desktop() {
   "${TARGET}-gcc" -std=gnu11 ${TARGET_CFLAGS} -Wall -Wextra -I"${DESKTOP_SRC}" \
     -o "${SYSROOT}/usr/bin/mochi-desktop" "${DESKTOP_SRC}/mochi-desktop.c" -lm >"${BLD}/build.log" 2>&1
   chmod 0755 "${SYSROOT}/usr/bin/mochi-desktop"
-  log "mochi-desktop complete ✓"
+  local SHADER_DEST="${SYSROOT}/System/Library/Shaders"
+  mkdir -p "${SHADER_DEST}" "${SYSROOT}/usr/share/mochi-desktop"
+  local BASE_URL="${MOCHI_DESKTOP_RAW_BASE:-https://raw.githubusercontent.com/aos2458/makedistroscript/main/desktop}"
+  for sf in quad.vert.glsl wallpaper.frag.glsl kawase_blur.frag.glsl liquid_glass.frag.glsl; do
+    if [[ -f "${DESKTOP_SRC}/shaders/${sf}" ]]; then cp -f "${DESKTOP_SRC}/shaders/${sf}" "${SHADER_DEST}/${sf}"
+    else wget -qO "${SHADER_DEST}/${sf}" "${BASE_URL}/shaders/${sf}"; fi
+  done
+  [[ -f "${DESKTOP_SRC}/mochi-glsl-host.c" ]] && cp -f "${DESKTOP_SRC}/mochi-glsl-host.c" "${SHADER_DEST}/mochi-glsl-host.c" || true
+  ln -sfn /System/Library/Shaders "${SYSROOT}/usr/share/mochi-desktop/shaders"
+  log "mochi-desktop + GLSL shaders complete ✓"
   mark_done "mochi-desktop"
 }
 

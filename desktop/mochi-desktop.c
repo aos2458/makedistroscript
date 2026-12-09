@@ -442,17 +442,105 @@ static void draw_shadow(int x, int y, int w, int h, int r, int spread) {
     }
 }
 
-/* Fast O(1) frosted glass using pre-blurred wallpaper + translucent tint + rim highlight */
+/* ─── GLSL Liquid Glass Shader Uniform State ──────────────────────────────── */
+typedef struct {
+    float bevel_px;
+    float refract_strength;
+    float dispersion;
+    float specular;
+    float frost_grain;
+    float tint_scale;
+    int   mode;       /* 0 = Liquid Glass, 1 = Crystal Glass, 2 = Frosted */
+    bool  loaded_glsl;
+} GlassShaderUniforms;
+
+static GlassShaderUniforms glass_u = {
+    13.0f, 9.5f, 2.4f, 0.34f, 0.018f, 0.88f, 0, false
+};
+
+static const char *glass_mode_pills[3] = { "Liquid", "Crystal", "Frosted" };
+
+static const char *active_glass_name(void) {
+    if (glass_u.mode == 1) return "Crystal Glass (GLSL)";
+    if (glass_u.mode == 2) return "Frosted Glass (GLSL)";
+    return "Liquid Glass (GLSL)";
+}
+
+static void apply_glass_preset(int mode) {
+    glass_u.mode = mode;
+    if (mode == 0) {
+        glass_u.bevel_px = 13.0f; glass_u.refract_strength = 9.5f;
+        glass_u.dispersion = 2.4f; glass_u.specular = 0.34f;
+        glass_u.frost_grain = 0.018f; glass_u.tint_scale = 0.88f;
+    } else if (mode == 1) {
+        glass_u.bevel_px = 16.0f; glass_u.refract_strength = 14.0f;
+        glass_u.dispersion = 3.8f; glass_u.specular = 0.46f;
+        glass_u.frost_grain = 0.012f; glass_u.tint_scale = 0.68f;
+    } else {
+        glass_u.bevel_px = 6.0f; glass_u.refract_strength = 0.0f;
+        glass_u.dispersion = 0.0f; glass_u.specular = 0.14f;
+        glass_u.frost_grain = 0.014f; glass_u.tint_scale = 1.00f;
+    }
+    mark_dirty_full();
+}
+
+static void load_glass_shader_uniforms(void) {
+    const char *paths[] = {
+        "/System/Library/Shaders/liquid_glass.frag.glsl",
+        "/usr/share/mochi-desktop/shaders/liquid_glass.frag.glsl",
+        "desktop/shaders/liquid_glass.frag.glsl",
+        NULL
+    };
+    FILE *f = NULL;
+    for (int i = 0; paths[i]; i++) {
+        f = fopen(paths[i], "r");
+        if (f) break;
+    }
+    if (!f) return;
+
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *tag = strstr(line, "@uniform");
+        if (!tag) continue;
+        char uname[64];
+        float val = 0.0f;
+        if (sscanf(tag + 8, "%63s %f", uname, &val) == 2) {
+            if (strcmp(uname, "u_bevel_px") == 0)              glass_u.bevel_px = val;
+            else if (strcmp(uname, "u_refract_strength") == 0) glass_u.refract_strength = val;
+            else if (strcmp(uname, "u_dispersion") == 0)       glass_u.dispersion = val;
+            else if (strcmp(uname, "u_specular") == 0)         glass_u.specular = val;
+            else if (strcmp(uname, "u_frost_grain") == 0)      glass_u.frost_grain = val;
+            else if (strcmp(uname, "u_tint_scale") == 0)       glass_u.tint_scale = val;
+        }
+    }
+    fclose(f);
+    glass_u.loaded_glsl = true;
+}
+
+static inline int clamp_i(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* Refractive Liquid Glass surface matching /System/Library/Shaders/liquid_glass.frag.glsl */
 static void fill_frosted_rect(int x, int y, int w, int h, int r, uint32_t tint_argb) {
     int y0 = y < clip_y0 ? clip_y0 : y;
     int y1 = (y + h) > clip_y1 ? clip_y1 : (y + h);
     if (y0 >= y1 || w <= 0 || h <= 0) return;
 
-    uint8_t ta = (uint8_t)(tint_argb >> 24);
+    int raw_ta = (int)((tint_argb >> 24) & 0xFFu);
+    int scaled_ta = clamp_i((int)((float)raw_ta * glass_u.tint_scale), 36, 245);
+    uint32_t ta = (uint32_t)scaled_ta;
     uint32_t inv = 255u - ta;
     uint32_t sr = ((tint_argb >> 16) & 0xFFu) * ta;
     uint32_t sg = ((tint_argb >> 8) & 0xFFu) * ta;
     uint32_t sb = (tint_argb & 0xFFu) * ta;
+
+    int bevel_i = (glass_u.mode == 2 || glass_u.bevel_px < 1.0f) ? 0 : (int)glass_u.bevel_px;
+    float inv_bevel = bevel_i > 0 ? (1.0f / (float)bevel_i) : 0.0f;
+    float refract = glass_u.refract_strength;
+    float disp = glass_u.dispersion;
+    float spec_k = glass_u.specular * 255.0f;
+    int grain_amp = (int)(glass_u.frost_grain * 255.0f);
 
     for (int py = y0; py < y1; py++) {
         int ins = rounded_row_inset(py, y, h, r);
@@ -462,20 +550,107 @@ static void fill_frosted_rect(int x, int y, int w, int h, int r, uint32_t tint_a
         if (sx1 > clip_x1) sx1 = clip_x1;
         if (sx0 >= sx1) continue;
         uint32_t *dst = &backbuf[py * fb_w];
-        uint32_t *src = &wallpaper_blur[py * fb_w];
+        uint32_t *bsrc = &wallpaper_blur[py * fb_w];
+
+        int dt = py - y;
+        int db = (y + h - 1) - py;
+        int dv = dt < db ? dt : db;
+        bool row_in_bevel = (bevel_i > 0 && dv < bevel_i);
+
         for (int px = sx0; px < sx1; px++) {
-            uint32_t bg = src[px];
-            uint32_t rr = (sr + ((bg >> 16) & 0xFFu) * inv) >> 8;
-            uint32_t gg = (sg + ((bg >> 8) & 0xFFu) * inv) >> 8;
-            uint32_t bb = (sb + (bg & 0xFFu) * inv) >> 8;
-            dst[px] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
+            int dl = px - x;
+            int dr = (x + w - 1) - px;
+            int dh = dl < dr ? dl : dr;
+            int d_edge = dh < dv ? dh : dv;
+
+            if (bevel_i == 0 || (!row_in_bevel && dh >= bevel_i)) {
+                /* Fast O(1) interior frosted glass path (~85% of pixels) */
+                uint32_t bg = bsrc[px];
+                int g = grain_amp > 0 ? ((((px * 73 ^ py * 179) & 7) - 3) * grain_amp) / 4 : 0;
+                int rr = (int)((sr + ((bg >> 16) & 0xFFu) * inv) >> 8) + g;
+                int gg = (int)((sg + ((bg >> 8) & 0xFFu) * inv) >> 8) + g;
+                int bb = (int)((sb + (bg & 0xFFu) * inv) >> 8) + g;
+                dst[px] = 0xFF000000u |
+                          ((uint32_t)clamp_i(rr, 0, 255) << 16) |
+                          ((uint32_t)clamp_i(gg, 0, 255) << 8) |
+                          (uint32_t)clamp_i(bb, 0, 255);
+                continue;
+            }
+
+            /* Optical bevel rim path: SDF normal + UV refraction + RGB chromatic dispersion + Fresnel specular */
+            float nx = 0.0f, ny = 0.0f;
+            if (r > 0 && ((dl < r && dt < r) || (dr < r && dt < r) || (dl < r && db < r) || (dr < r && db < r))) {
+                int cx = (dl < r) ? (x + r) : (x + w - r - 1);
+                int cy = (dt < r) ? (y + r) : (y + h - r - 1);
+                float cdx = (float)(px - cx), cdy = (float)(py - cy);
+                float clen = sqrtf(cdx * cdx + cdy * cdy);
+                if (clen > 0.001f) { nx = cdx / clen; ny = cdy / clen; }
+                int cd = r - (int)clen;
+                if (cd < 0) cd = 0;
+                d_edge = cd;
+            } else {
+                if (dl == d_edge) nx = -1.0f;
+                else if (dr == d_edge) nx = 1.0f;
+                if (dt == d_edge) ny = -1.0f;
+                else if (db == d_edge) ny = 1.0f;
+                if (nx != 0.0f && ny != 0.0f) { nx *= 0.7071f; ny *= 0.7071f; }
+            }
+
+            float bt = 1.0f - (float)d_edge * inv_bevel;
+            if (bt < 0.0f) bt = 0.0f;
+            float lens = bt * bt;
+
+            int ox_g = -(int)(nx * lens * refract);
+            int oy_g = -(int)(ny * lens * refract);
+            int ox_d = -(int)(nx * lens * disp);
+            int oy_d = -(int)(ny * lens * disp);
+
+            int xr = clamp_i(px + ox_g + ox_d, 0, fb_w - 1);
+            int yr = clamp_i(py + oy_g + oy_d, 0, fb_h - 1);
+            int xg = clamp_i(px + ox_g,        0, fb_w - 1);
+            int yg = clamp_i(py + oy_g,        0, fb_h - 1);
+            int xb = clamp_i(px + ox_g - ox_d, 0, fb_w - 1);
+            int yb = clamp_i(py + oy_g - oy_d, 0, fb_h - 1);
+
+            /* Blend blurred + sharp refracted backdrop (thick-glass rim clarity lift) */
+            uint32_t sharp_w = (uint32_t)(lens * 96.0f);
+            uint32_t blur_w  = 256u - sharp_w;
+            uint32_t bg_r = ((((wallpaper_blur[yr * fb_w + xr] >> 16) & 0xFFu) * blur_w) +
+                             (((wallpaper     [yr * fb_w + xr] >> 16) & 0xFFu) * sharp_w)) >> 8;
+            uint32_t bg_g = ((((wallpaper_blur[yg * fb_w + xg] >>  8) & 0xFFu) * blur_w) +
+                             (((wallpaper     [yg * fb_w + xg] >>  8) & 0xFFu) * sharp_w)) >> 8;
+            uint32_t bg_b = (((wallpaper_blur [yb * fb_w + xb]        & 0xFFu) * blur_w) +
+                             ((wallpaper      [yb * fb_w + xb]        & 0xFFu) * sharp_w)) >> 8;
+
+            int rr = (int)((sr + bg_r * inv) >> 8);
+            int gg = (int)((sg + bg_g * inv) >> 8);
+            int bb = (int)((sb + bg_b * inv) >> 8);
+
+            /* Directional top-left studio Fresnel specular sheen + warm bottom-right bounce */
+            float ndotl = nx * (-0.55f) + ny * (-0.84f);
+            float bounce = (ndotl < 0.0f) ? (-ndotl * 0.35f) : 0.0f;
+            if (ndotl < 0.0f) ndotl = 0.0f;
+            float fresnel = lens * bt * (0.35f + 0.65f * (ndotl + bounce)) * spec_k;
+            rr += (int)fresnel;
+            gg += (int)(fresnel * 0.90f);
+            bb += (int)(fresnel * 0.96f);
+
+            /* Crisp luminous inner hairline */
+            if (d_edge <= 1) {
+                float hl = (0.20f + 0.24f * ndotl) * 255.0f;
+                rr += (int)hl;
+                gg += (int)(hl * (0.72f + 0.24f * ndotl));
+                bb += (int)(hl * (0.84f + 0.14f * ndotl));
+            }
+
+            dst[px] = 0xFF000000u |
+                      ((uint32_t)clamp_i(rr, 0, 255) << 16) |
+                      ((uint32_t)clamp_i(gg, 0, 255) << 8) |
+                      (uint32_t)clamp_i(bb, 0, 255);
         }
     }
-    /* Crisp luminous top rim + glass border */
-    stroke_rounded_rect(x, y, w, h, r, 0x38FFDCEBu);
-    if (w > 2 * r + 4 && y + 1 >= clip_y0 && y + 1 < clip_y1) {
-        fill_rect(x + r, y + 1, w - 2 * r, 1, 0x30FFFFFFu);
-    }
+    /* Crisp outer glass edge */
+    stroke_rounded_rect(x, y, w, h, r, (glass_u.mode == 1) ? 0x60FFE8F4u : 0x40FFDCEBu);
 }
 
 static void draw_circle(int cx, int cy, int r, uint32_t argb) {
@@ -1355,7 +1530,7 @@ static void init_windows(void) {
     int th = (fb_h * 64) / 100; if (th > 480) th = 480; if (th < 320) th = 320;
 
     wins[APP_TERMINAL] = (Window){ APP_TERMINAL, "Terminal - bash 5.3", 36, MENUBAR_H + 28, tw, th, 0,0,0,0, true, false, false, 2 };
-    wins[APP_SYSTEM]   = (Window){ APP_SYSTEM,   "About MochiOS & System", 36 + tw + 22, MENUBAR_H + 28, fb_w - tw - 94, 424, 0,0,0,0, true, false, false, 1 };
+    wins[APP_SYSTEM]   = (Window){ APP_SYSTEM,   "About MochiOS & System", 36 + tw + 22, MENUBAR_H + 28, fb_w - tw - 94, 476, 0,0,0,0, true, false, false, 1 };
     if (wins[APP_SYSTEM].w < 340) { wins[APP_SYSTEM].x = fb_w - 380; wins[APP_SYSTEM].w = 350; }
     wins[APP_FILES]    = (Window){ APP_FILES,    "Files - MochiOS", 110, MENUBAR_H + 56, 700, 440, 0,0,0,0, false, false, false, 0 };
     wins[APP_NOTES]    = (Window){ APP_NOTES,    "Notes - /tmp/mochi-notes.txt", 180, MENUBAR_H + 84, 520, 380, 0,0,0,0, false, false, false, 0 };
@@ -1402,7 +1577,6 @@ static void calc_press(const char *lbl) {
 /* ─── Drawing Apps ────────────────────────────────────────────────────────── */
 static void draw_terminal_body(Window *w) {
     int bx = w->x + 1, by = w->y + TITLEBAR_H, bw = w->w - 2, bh = w->h - TITLEBAR_H - 1;
-    fill_rounded_rect(bx, by, bw, bh, 8, COL_TERM_BG);
     set_clip(bx + 8, by + 6, bw - 16, bh - 12);
 
     int vis_rows = (bh - 12) / FONT_H;
@@ -1434,7 +1608,6 @@ static void draw_terminal_body(Window *w) {
 
 static void draw_files_body(Window *w) {
     int bx = w->x + 1, by = w->y + TITLEBAR_H, bw = w->w - 2, bh = w->h - TITLEBAR_H - 1;
-    fill_rounded_rect(bx, by, bw, bh, 8, COL_WIN_BG);
     set_clip(bx, by, bw, bh);
 
     /* Path breadcrumb bar */
@@ -1493,7 +1666,6 @@ static void draw_files_body(Window *w) {
 
 static void draw_system_body(Window *w) {
     int bx = w->x + 1, by = w->y + TITLEBAR_H, bw = w->w - 2, bh = w->h - TITLEBAR_H - 1;
-    fill_rounded_rect(bx, by, bw, bh, 8, COL_WIN_BG);
     set_clip(bx + 14, by + 10, bw - 28, bh - 20);
 
     /* Sakura Mochi emblem + OS title */
@@ -1561,24 +1733,44 @@ static void draw_system_body(Window *w) {
         int lw = ui_text_width(ui_fonts[i].pill);
         draw_text(px + (pw - lw) / 2, y + 4, ui_fonts[i].pill, sel ? 0xFF171321u : COL_TEXT_HI);
     }
-    y += 38;
+    y += 32;
+
+    /* Live GLSL Liquid Glass Shader mode switcher */
+    draw_text(bx + 18, y, "Shader", COL_TEXT_DIM);
+    draw_text(bx + 106, y, active_glass_name(), COL_MINT);
+    y += 24;
+
+    int gw = (bw - 36 - 12) / 3;
+    for (int i = 0; i < 3; i++) {
+        int gx = bx + 18 + i * (gw + 6);
+        bool sel = (glass_u.mode == i);
+        fill_rounded_rect(gx, y, gw, 24, 6, sel ? COL_MINT : COL_PANEL_BG);
+        if (!sel) stroke_rounded_rect(gx, y, gw, 24, 6, COL_BORDER);
+        int lw = ui_text_width(glass_mode_pills[i]);
+        draw_text(gx + (gw - lw) / 2, y + 4, glass_mode_pills[i], sel ? 0xFF171321u : COL_TEXT_HI);
+    }
+    y += 36;
 
     /* Action buttons */
-    fill_rounded_rect(bx + 18, y, 168, 30, 7, 0xFFE38BB2u);
+    fill_rounded_rect(bx + 18, y, 132, 30, 7, 0xFFE38BB2u);
     int ffw = ui_text_width("Run fastfetch");
-    draw_text(bx + 18 + (168 - ffw) / 2, y + 7, "Run fastfetch", 0xFF171321u);
+    draw_text(bx + 18 + (132 - ffw) / 2, y + 7, "Run fastfetch", 0xFF171321u);
 
-    fill_rounded_rect(bx + 198, y, 130, 30, 7, COL_PANEL_BG);
-    stroke_rounded_rect(bx + 198, y, 130, 30, 7, COL_BORDER);
+    fill_rounded_rect(bx + 158, y, 92, 30, 7, COL_PANEL_BG);
+    stroke_rounded_rect(bx + 158, y, 92, 30, 7, COL_BORDER);
     int brw = ui_text_width("Browse /");
-    draw_text(bx + 198 + (130 - brw) / 2, y + 7, "Browse /", COL_TEXT_HI);
+    draw_text(bx + 158 + (92 - brw) / 2, y + 7, "Browse /", COL_TEXT_HI);
+
+    fill_rounded_rect(bx + 258, y, 92, 30, 7, COL_PANEL_BG);
+    stroke_rounded_rect(bx + 258, y, 92, 30, 7, COL_BORDER);
+    int shw = ui_text_width("Shaders");
+    draw_text(bx + 258 + (92 - shw) / 2, y + 7, "Shaders", COL_MINT);
 
     reset_clip();
 }
 
 static void draw_notes_body(Window *w) {
     int bx = w->x + 1, by = w->y + TITLEBAR_H, bw = w->w - 2, bh = w->h - TITLEBAR_H - 1;
-    fill_rounded_rect(bx, by, bw, bh, 8, COL_WIN_BG);
     set_clip(bx, by, bw, bh);
 
     /* Toolbar */
@@ -1611,7 +1803,6 @@ static const char *calc_keys[5][4] = {
 
 static void draw_calc_body(Window *w) {
     int bx = w->x + 1, by = w->y + TITLEBAR_H, bw = w->w - 2, bh = w->h - TITLEBAR_H - 1;
-    fill_rounded_rect(bx, by, bw, bh, 8, COL_WIN_BG);
     set_clip(bx, by, bw, bh);
 
     /* Display */
@@ -1645,10 +1836,17 @@ static void draw_window(int idx) {
     Window *w = &wins[idx];
     if (!w->open || w->minimized) return;
 
-    draw_shadow(w->x, w->y, w->w, w->h, 11, 10);
-    /* Frosted title bar + crisp border */
-    uint32_t bar_tint = (focused_win == idx) ? 0xD4261E36u : 0xB81C1628u;
-    fill_frosted_rect(w->x, w->y, w->w, TITLEBAR_H + 8, 10, bar_tint);
+    draw_shadow(w->x, w->y, w->w, w->h, 12, 12);
+    /* Full translucent Liquid Glass window slab with refractive curved bevel rim */
+    uint32_t win_tint = (w->type == APP_TERMINAL)
+        ? ((focused_win == idx) ? 0xD2120E1Bu : 0xBA100C18u)
+        : ((focused_win == idx) ? 0xC4191326u : 0xAC151020u);
+    fill_frosted_rect(w->x, w->y, w->w, w->h, 12, win_tint);
+
+    /* Subtle luminous glass title bar sheen + hairline separator */
+    fill_rect(w->x + 12, w->y + 1, w->w - 24, TITLEBAR_H - 2,
+              (focused_win == idx) ? 0x1EFFE4F2u : 0x10FFFFFFu);
+    fill_rect(w->x + 1, w->y + TITLEBAR_H - 1, w->w - 2, 1, 0x2CFFDCEBu);
 
     /* Body */
     switch (w->type) {
@@ -1661,7 +1859,7 @@ static void draw_window(int idx) {
     }
 
     /* Outer subtle border */
-    stroke_rounded_rect(w->x, w->y, w->w, w->h, 10, (focused_win == idx) ? 0x55F9A8C9u : 0x30FFFFFFu);
+    stroke_rounded_rect(w->x, w->y, w->w, w->h, 12, (focused_win == idx) ? 0x62F9A8C9u : 0x34FFFFFFu);
 
     /* Traffic-light buttons */
     int ty = w->y + TITLEBAR_H / 2;
@@ -2087,13 +2285,27 @@ static void handle_mouse_down(int x, int y) {
                 }
             }
         }
-        int btn_y = pills_y + 38;
+        int glass_y = pills_y + 32 + 24;
+        if (y >= glass_y && y < glass_y + 24) {
+            int gw = (bw - 36 - 12) / 3;
+            for (int i = 0; i < 3; i++) {
+                int gx = bx + 18 + i * (gw + 6);
+                if (x >= gx && x < gx + gw) {
+                    apply_glass_preset(i);
+                    return;
+                }
+            }
+        }
+        int btn_y = glass_y + 36;
         if (y >= btn_y && y < btn_y + 30) {
-            if (x >= bx + 18 && x < bx + 186) {
+            if (x >= bx + 18 && x < bx + 150) {
                 focus_window(APP_TERMINAL);
                 term_write("fastfetch\n", 10);
-            } else if (x >= bx + 198 && x < bx + 328) {
+            } else if (x >= bx + 158 && x < bx + 250) {
                 fm_load_dir("/");
+                focus_window(APP_FILES);
+            } else if (x >= bx + 258 && x < bx + 350) {
+                fm_load_dir("/System/Library/Shaders");
                 focus_window(APP_FILES);
             }
         }
@@ -2361,6 +2573,7 @@ int main(void) {
 
     render_wallpaper();
     init_ui_fonts();
+    load_glass_shader_uniforms();
     refresh_sys_stats(true);
     init_windows();
     fm_load_dir("/");
@@ -2370,8 +2583,10 @@ int main(void) {
     render_frame();
 
     /* Announce ready status on serial/stdout for diagnostics & CI verification */
-    printf("MOCHI_DESKTOP_READY %dx%d@%dbpp (%.16s) font=%s\n",
-           fb_w, fb_h, (int)vinfo.bits_per_pixel, finfo.id, active_font_name());
+    printf("MOCHI_DESKTOP_READY %dx%d@%dbpp (%.16s) font=%s shader=%s\n",
+           fb_w, fb_h, (int)vinfo.bits_per_pixel, finfo.id,
+           active_font_name(),
+           glass_u.loaded_glsl ? "liquid_glass.frag.glsl" : "builtin");
     fflush(stdout);
 
     struct pollfd pfds[MAX_INPUT_FDS + 2];
