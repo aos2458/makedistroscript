@@ -625,7 +625,7 @@ static void draw_calendar_body(Window *w) {
         if (is_today) {
             fill_rounded_rect(dx + 4, dy, cw - 8, row_h - 4, 7, COL_SAKURA);
         }
-        char ds[8];
+        char ds[16];
         snprintf(ds, sizeof(ds), "%d", day);
         draw_text(dx + (cw - ui_text_width(ds)) / 2, dy + (row_h - FONT_H) / 2 - 2, ds,
                   is_today ? 0xFF171321u : ((col == 0 || col == 6) ? COL_LAVENDER : COL_TEXT_HI));

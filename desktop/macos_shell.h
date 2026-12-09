@@ -2,7 +2,7 @@
  * MochiOS macOS-Style Shell Overlays & Application Starter (GPLv3)
  * Included by mochi-desktop.c:
  *   - Multi-menu top Menu Bar (MochiOS, File, Edit, View, Window)
- *   - Launchpad full-screen Application Starter (10 built-in + /Applications/*.app scan)
+ *   - Launchpad full-screen Application Starter (10 built-in + /Applications .app scan)
  *   - Control Center floating Liquid Glass panel
  *   - Mission Control / Expose window overview
  *   - App Switcher HUD (Alt+Tab)
@@ -53,7 +53,7 @@ static const StarterAppInfo starter_apps[APP_COUNT] = {
     { APP_SKETCH,   "Sketch",           "//", "Creativity",   0xFF6B489Cu }
 };
 
-/* ─── Dynamic /Applications/*.app Bundle Registry ─────────────────────────── */
+/* ─── Dynamic /Applications .app Bundle Registry ──────────────────────────── */
 #define MAX_CUSTOM_APPS 12
 typedef struct {
     char name[48];
@@ -136,7 +136,7 @@ static void launch_starter_app(AppType app) {
     mark_dirty_full();
 }
 
-/* ─── .app Bundle Parsing & Dynamic Discovery (/Applications/*.app) ───────── */
+/* ─── .app Bundle Parsing & Dynamic Discovery (/Applications .app) ────────── */
 static bool str_ieq(const char *a, const char *b) {
     if (!a || !b) return false;
     while (*a && *b) {
@@ -633,7 +633,7 @@ static void draw_launchpad(void) {
     if (launchpad_query[0]) draw_text(sx + 14, sy + 9, launchpad_query, COL_TEXT_HI);
     else draw_text(sx + 14, sy + 9, "Search applications (Enter to launch, Esc to close)...", COL_TEXT_DIM);
 
-    /* 5-column Grid of Built-in + Discovered /Applications/*.app Bundles */
+    /* 5-column Grid of Built-in + Discovered /Applications .app Bundles */
     int cols = 5, tile_w = 136, tile_h = 116, gap_x = 24, gap_y = 20;
     int grid_w = cols * tile_w + (cols - 1) * gap_x;
     int gx0 = (fb_w - grid_w) / 2;
