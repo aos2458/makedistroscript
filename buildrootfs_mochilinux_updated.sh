@@ -1921,6 +1921,7 @@ export XDG_VTNR="1"
 export XKB_CONFIG_ROOT="/usr/share/X11/xkb"
 export FONTCONFIG_FILE="/etc/fonts/fonts.conf"
 export LIBGL_ALWAYS_SOFTWARE="1"
+export EGL_PLATFORM="wayland"
 export GALLIUM_DRIVER="llvmpipe"
 export MESA_LOADER_DRIVER_OVERRIDE="swrast"
 export LIBGL_DRIVERS_PATH="${SP}/rt/dri"
@@ -2015,6 +2016,10 @@ path=
 
 [keyboard]
 keymap_layout=us
+
+[output]
+name=Virtual-1
+mode=1280x720
 WINI
 
 # Background watcher: launch starter apps & announce ready once Weston + sphere-shell come up
@@ -2045,7 +2050,7 @@ WINI
   fi
 ) &
 
-"${SP}/bin/weston" --backend=drm --renderer=pixman --tty=1 --shell=desktop \
+"${SP}/bin/weston" --backend=drm --renderer=pixman --shell=desktop \
   --config="${INI}" --socket=wayland-0 --log=/run/weston.log
 RC=$?
 

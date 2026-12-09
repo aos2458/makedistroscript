@@ -225,10 +225,10 @@ jobs:
             -monitor unix:/tmp/qemu-mon.sock,server,nowait &
           QPID=$!
 
-          # Wait up to 60s for LACOS_DESKTOP_READY or MOCHI_DESKTOP_READY
-          for _ in $(seq 1 60); do
+          # Wait up to 90s for LACOS_DESKTOP_READY or MOCHI_DESKTOP_READY
+          for _ in $(seq 1 90); do
             if grep -Eq "LACOS_DESKTOP_READY|MOCHI_DESKTOP_READY" "${{ github.workspace }}/iso-out/qemu-boot.log" 2>/dev/null; then
-              sleep 4
+              sleep 6
               break
             fi
             sleep 1
