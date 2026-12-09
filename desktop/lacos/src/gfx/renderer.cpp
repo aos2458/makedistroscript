@@ -5,6 +5,8 @@
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace gfx {
 
@@ -55,6 +57,9 @@ bool Renderer::init() {
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);   // premultiplied alpha everywhere
+    const char* ren = (const char*)glGetString(GL_RENDERER);
+    swFast_ = getenv("SPHERE_SW_FAST") != nullptr ||
+              (ren && (strstr(ren, "llvmpipe") || strstr(ren, "softpipe") || strstr(ren, "SwiftShader")));
     return true;
 }
 
@@ -253,6 +258,11 @@ void Renderer::bakeWallpaper() {
     wallDirty_ = false;
     float sw = sw_ > 0 ? sw_ : w_, sh = sh_ > 0 ? sh_ : h_;
     int bw = std::max(1, (int)std::lround(sw * scale_)), bh = std::max(1, (int)std::lround(sh * scale_));
+    if (swFast_ && wallPath_.empty()) {
+        // Software rasterizer (llvmpipe): bake procedural shader at 1/2 resolution (4x faster boot, smooth GL_LINEAR upscale)
+        bw = std::max(1, bw / 2);
+        bh = std::max(1, bh / 2);
+    }
     if (gSharedWall.tex && gSharedWall.w == bw && gSharedWall.h == bh && gSharedWall.path == wallPath_) {
         return;
     }
@@ -397,13 +407,30 @@ void Renderer::captureBackdrop() {
         gauss_.set("uStep", 0.0f, 1.0f / tmp.h);
         fullscreen(gauss_);
     };
-    // light: scene -> half -> gaussian(sigma L)
-    down(scene_, halfA_);
-    blur(halfA_, halfB_, kLightSigma * scale_ / 2);
-    // heavy: light -> quarter -> gaussian(sqrt(H^2 - L^2))
-    float heavy = heavySigma();
-    down(halfA_, quarterA_);
-    blur(quarterA_, quarterB_, std::sqrt(std::max(1.f, heavy * heavy - kLightSigma * kLightSigma)) * scale_ / 4);
+    if (swFast_) {
+        // Fast Kawase blur on software GL (avoids 4x 33-tap separable Gaussian loops on CPU)
+        down(scene_, halfA_);
+        down(halfA_, quarterA_);
+        down_.use();
+        down_.set("uTex", 0);
+        down_.set("uOffset", 1.75f);
+        down_.set("uHalfPixel", 0.5f / quarterA_.w, 0.5f / quarterA_.h);
+        glBindFramebuffer(GL_FRAMEBUFFER, quarterB_.fbo);
+        glViewport(0, 0, quarterB_.w, quarterB_.h);
+        glBindTexture(GL_TEXTURE_2D, quarterA_.tex);
+        fullscreen(down_);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, quarterB_.fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, quarterA_.fbo);
+        glBlitFramebuffer(0, 0, quarterA_.w, quarterA_.h, 0, 0, quarterA_.w, quarterA_.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    } else {
+        // light: scene -> half -> gaussian(sigma L)
+        down(scene_, halfA_);
+        blur(halfA_, halfB_, kLightSigma * scale_ / 2);
+        // heavy: light -> quarter -> gaussian(sqrt(H^2 - L^2))
+        float heavy = heavySigma();
+        down(halfA_, quarterA_);
+        blur(quarterA_, quarterB_, std::sqrt(std::max(1.f, heavy * heavy - kLightSigma * kLightSigma)) * scale_ / 4);
+    }
     glEnable(GL_BLEND);
     bindScene();
 }

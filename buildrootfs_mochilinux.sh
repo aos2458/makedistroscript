@@ -986,115 +986,6 @@ step_linux_firmware() {
   mark_done "linux-firmware"
 }
 
-step_mochi_desktop() {
-  if [[ "${BUILD_DESKTOP}" != "1" ]]; then return 0; fi
-  step "STEP 22d — Building MochiOS Native Framebuffer Desktop (mochi-desktop)"
-  is_done "mochi-desktop" && { info "Already done — skipping."; return 0; }
-  local DESKTOP_SRC=""
-  for cand in "${SCRIPT_DIR}/desktop" "${PWD}/desktop"; do
-    if [[ -f "${cand}/mochi-desktop.c" && -f "${cand}/font8x16.h" && -f "${cand}/stb_truetype.h" && -f "${cand}/macos_icons.h" && -f "${cand}/apps_macos.h" && -f "${cand}/macos_shell.h" ]]; then DESKTOP_SRC="${cand}"; break; fi
-  done
-  if [[ -z "${DESKTOP_SRC}" ]]; then
-    DESKTOP_SRC="${SOURCES_DIR}/mochi-desktop"; mkdir -p "${DESKTOP_SRC}"
-    local BASE_URL="${MOCHI_DESKTOP_RAW_BASE:-https://raw.githubusercontent.com/aos2458/makedistroscript/main/desktop}"
-    for df in mochi-desktop.c font8x16.h stb_truetype.h macos_icons.h apps_macos.h macos_shell.h; do
-      wget -qO "${DESKTOP_SRC}/${df}" "${BASE_URL}/${df}"
-    done
-  fi
-  local BLD="${BUILD_DIR}/mochi-desktop"
-  mkdir -p "${BLD}" "${SYSROOT}/usr/bin"
-  "${TARGET}-gcc" -std=gnu11 ${TARGET_CFLAGS} -Wall -Wextra -I"${DESKTOP_SRC}" \
-    -o "${SYSROOT}/usr/bin/mochi-desktop" "${DESKTOP_SRC}/mochi-desktop.c" -lm >"${BLD}/build.log" 2>&1
-  chmod 0755 "${SYSROOT}/usr/bin/mochi-desktop"
-  local SHADER_DEST="${SYSROOT}/System/Library/Shaders"
-  mkdir -p "${SHADER_DEST}" "${SYSROOT}/usr/share/mochi-desktop"
-  local BASE_URL="${MOCHI_DESKTOP_RAW_BASE:-https://raw.githubusercontent.com/aos2458/makedistroscript/main/desktop}"
-  for sf in quad.vert.glsl wallpaper.frag.glsl kawase_blur.frag.glsl liquid_glass.frag.glsl; do
-    if [[ -f "${DESKTOP_SRC}/shaders/${sf}" ]]; then cp -f "${DESKTOP_SRC}/shaders/${sf}" "${SHADER_DEST}/${sf}"
-    else wget -qO "${SHADER_DEST}/${sf}" "${BASE_URL}/shaders/${sf}"; fi
-  done
-  [[ -f "${DESKTOP_SRC}/mochi-glsl-host.c" ]] && cp -f "${DESKTOP_SRC}/mochi-glsl-host.c" "${SHADER_DEST}/mochi-glsl-host.c" || true
-  ln -sfn /System/Library/Shaders "${SYSROOT}/usr/share/mochi-desktop/shaders"
-  local APP_DIR="${SYSROOT}/Applications"
-  mkdir -p "${APP_DIR}"
-  local -a STARTER_APPS=(
-    "Terminal|com.mochios.terminal|Utilities|Terminal"
-    "Finder|com.mochios.finder|System|Finder"
-    "About MochiOS|com.mochios.about|System|AboutMochiOS"
-    "Notes|com.mochios.notes|Productivity|Notes"
-    "Calculator|com.mochios.calculator|Utilities|Calculator"
-    "System Settings|com.mochios.settings|System|SystemSettings"
-    "Activity Monitor|com.mochios.monitor|Utilities|ActivityMonitor"
-    "Clock|com.mochios.clock|Utilities|Clock"
-    "Calendar|com.mochios.calendar|Productivity|Calendar"
-    "Sketch|com.mochios.sketch|Creativity|Sketch"
-  )
-  local spec app_name bundle_id app_cat exec_bin
-  for spec in "${STARTER_APPS[@]}"; do
-    IFS='|' read -r app_name bundle_id app_cat exec_bin <<< "${spec}"
-    mkdir -p "${APP_DIR}/${app_name}.app/Contents/MacOS"
-    cat > "${APP_DIR}/${app_name}.app/Contents/Info.plist" << PLISTEOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key>
-  <string>${app_name}</string>
-  <key>CFBundleIdentifier</key>
-  <string>${bundle_id}</string>
-  <key>CFBundleVersion</key>
-  <string>1.0</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleExecutable</key>
-  <string>${exec_bin}</string>
-  <key>LSApplicationCategoryType</key>
-  <string>${app_cat}</string>
-  <key>MochiBuiltinApp</key>
-  <string>${app_name}</string>
-</dict>
-</plist>
-PLISTEOF
-    cat > "${APP_DIR}/${app_name}.app/Contents/MacOS/${exec_bin}" << APPEXEOF
-#!/usr/bin/bash
-exec /usr/bin/open -a "${app_name}" "\$@"
-APPEXEOF
-    chmod 0755 "${APP_DIR}/${app_name}.app/Contents/MacOS/${exec_bin}"
-  done
-  cat > "${SYSROOT}/usr/bin/open" << 'OPENEOF'
-#!/usr/bin/bash
-set -e
-CTL=""
-for cand in /run/mochi-desktop.ctl /tmp/mochi-desktop.ctl; do
-  [[ -p "${cand}" ]] && { CTL="${cand}"; break; }
-done
-send_ctl() {
-  [[ -n "${CTL}" ]] || { echo "open: mochi-desktop is not running" >&2; return 1; }
-  printf '%s\n' "$1" > "${CTL}"
-}
-case "${1:-}" in
-  ""|-h|--help) echo "Usage: open [-a <App> | --list | --launchpad | --mission-control | --control-center | --spotlight | --lock | --rescan | --toast <msg> | <path>]" ;;
-  --list) for app in /Applications/*.app; do [[ -d "${app}" ]] && basename "${app}"; done ;;
-  --launchpad) send_ctl "launchpad" ;;
-  --mission-control) send_ctl "mission" ;;
-  --control-center) send_ctl "control" ;;
-  --spotlight) send_ctl "spotlight" ;;
-  --lock) send_ctl "lock" ;;
-  --rescan) send_ctl "rescan" ;;
-  --toast) shift; send_ctl "toast $*" ;;
-  --wallpaper) shift; send_ctl "wallpaper ${1:-0}" ;;
-  --glass) shift; send_ctl "glass ${1:-0}" ;;
-  --font) shift; send_ctl "font ${1:-0}" ;;
-  -a) shift; [[ $# -ge 1 ]] || { echo "open: -a requires an app name" >&2; exit 1; }; send_ctl "open $1" ;;
-  *) target="$1"; [[ -e "${target}" && "${target}" != /* ]] && target="$(pwd)/${target}"; send_ctl "open ${target}" ;;
-esac
-OPENEOF
-  chmod 0755 "${SYSROOT}/usr/bin/open"
-  ln -sfn open "${SYSROOT}/usr/bin/mochi-app"
-  log "mochi-desktop + GLSL shaders + /Applications starter bundles complete ✓"
-  mark_done "mochi-desktop"
-}
-
 step_system_fonts() {
   if [[ "${INSTALL_FONTS}" != "1" ]]; then return 0; fi
   step "STEP 22e — Installing System Fonts (Inter Variable, Google Sans, Noto Sans + SF Pro alias)"
@@ -1240,9 +1131,9 @@ int main(void) {
         if (ff == 0) { char *ff_argv[] = { "/usr/bin/fastfetch", NULL }; execv(ff_argv[0], ff_argv); _exit(127); }
         else if (ff > 0) { int st = 0; waitpid(ff, &st, 0); }
     }
-    if (!has_cmdline_flag("mochi.nogui=1") && access("/dev/fb0", R_OK | W_OK) == 0 && access("/usr/bin/mochi-desktop", X_OK) == 0) {
+    if (!has_cmdline_flag("mochi.nogui=1") && access("/opt/sphereos/bin/mochi-lacos-start", X_OK) == 0 && access("/dev/dri/card0", R_OK | W_OK) == 0) {
         pid_t gui = fork();
-        if (gui == 0) { setsid(); char *gargv[] = { "/usr/bin/mochi-desktop", NULL }; execv(gargv[0], gargv); _exit(127); }
+        if (gui == 0) { setsid(); char *gargv[] = { "/opt/sphereos/bin/mochi-lacos-start", NULL }; execv(gargv[0], gargv); _exit(127); }
     }
     for (;;) {
         pid_t pid = fork();
@@ -1426,7 +1317,6 @@ main() {
   run_step "15-22-userland"     step_userland_parallel
   run_step "22b-fastfetch"      step_fastfetch
   run_step "22c-linux-firmware" step_linux_firmware
-  run_step "22d-mochi-desktop"  step_mochi_desktop
   run_step "22e-system-fonts"   step_system_fonts
   run_step "23-finalize-layout" step_finalize_layout
   run_step "24-artifacts"       step_create_artifacts

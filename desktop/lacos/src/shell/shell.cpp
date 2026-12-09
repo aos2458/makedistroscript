@@ -215,6 +215,7 @@ bool Shell::setupLayers() {
 void Shell::attach(Part p, platform::Surface* s) {
     View& v = views_[p];
     v.surf = s;
+    v.backdropValid = false;
     v.r = std::make_unique<gfx::Renderer>();
     if (!v.r->init()) {
         fprintf(stderr, "[shell] renderer init failed\n");
@@ -236,6 +237,7 @@ void Shell::attach(Part p, platform::Surface* s) {
             ts_.setScale((float)sc);
         }
         vv.r->resize(w * sc, h * sc, (float)sc);
+        vv.backdropValid = false;
         if (p == PWall) {
             W_ = (float)w;
             H_ = (float)h;
@@ -368,20 +370,25 @@ void Shell::renderPart(Part p) {
             drawMenuBar();
             break;
         case PDock:
-            // glass needs what is behind: the wallpaper (windows never sit
-            // under the dock), blurred, then the surface is cleared again
+            // glass needs what is behind: the static wallpaper, blurred once and cached across hover frames
             r.beginFrame(true);
-            r.drawWallpaper();
-            r.captureBackdrop();
-            r.clear();
+            if (!v.backdropValid) {
+                r.drawWallpaper();
+                r.captureBackdrop();
+                r.clear();
+                v.backdropValid = true;
+            }
             drawDock();
             drawTooltip();
             break;
         case POverlay:
             r.beginFrame(true);
-            r.drawWallpaper();
-            r.captureBackdrop();
-            r.clear();
+            if (!v.backdropValid) {
+                r.drawWallpaper();
+                r.captureBackdrop();
+                r.clear();
+                v.backdropValid = true;
+            }
             drawMissionControl();
             drawNotification();
             drawNotificationCenter();
@@ -1537,8 +1544,10 @@ void Shell::refreshWallpaper(bool startup) {
     fprintf(stderr, "[shell] wallpaper (%s): %s\n", w.source.c_str(),
             w.path.empty() ? "procedural Golden Gate" : w.path.c_str());
     if (startup) return;
-    for (auto& v : views_)
+    for (auto& v : views_) {
+        v.backdropValid = false;
         if (v.r) v.r->setWallpaperImage(wallpaper_);
+    }
     redrawAll();
     if (View& wv = views_[PWall]; wv.surf) wv.surf->requestRedraw();
 }

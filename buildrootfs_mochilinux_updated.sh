@@ -57,7 +57,6 @@ ENABLE_LTO="${ENABLE_LTO:-0}"
 KEEP_DEBUG="${KEEP_DEBUG:-0}"
 BUILD_KERNEL="${BUILD_KERNEL:-0}"
 BUILD_ISO="${BUILD_ISO:-1}"
-BUILD_DESKTOP="${BUILD_DESKTOP:-1}"
 INSTALL_LACOS="${INSTALL_LACOS:-1}"
 LACOS_REPO="${LACOS_REPO:-https://github.com/arizkami/lacos.git}"
 INSTALL_FONTS="${INSTALL_FONTS:-1}"
@@ -1380,197 +1379,6 @@ step_linux_firmware() {
 }
 
 # =============================================================================
-#  STEP 22d — Build MochiOS Native Framebuffer Desktop (mochi-desktop)
-# =============================================================================
-step_mochi_desktop() {
-  if [[ "${BUILD_DESKTOP}" != "1" ]]; then
-    info "BUILD_DESKTOP=0 — skipping mochi-desktop build."
-    return 0
-  fi
-
-  step "STEP 22d — Building MochiOS Native Framebuffer Desktop (mochi-desktop)"
-  is_done "mochi-desktop" && { info "Already done — skipping."; return 0; }
-
-  local DESKTOP_SRC=""
-  for cand in "${SCRIPT_DIR}/desktop" "${PWD}/desktop"; do
-    if [[ -f "${cand}/mochi-desktop.c" && -f "${cand}/font8x16.h" && -f "${cand}/stb_truetype.h" && -f "${cand}/macos_icons.h" && -f "${cand}/apps_macos.h" && -f "${cand}/macos_shell.h" ]]; then
-      DESKTOP_SRC="${cand}"
-      break
-    fi
-  done
-
-  if [[ -z "${DESKTOP_SRC}" ]]; then
-    DESKTOP_SRC="${SOURCES_DIR}/mochi-desktop"
-    mkdir -p "${DESKTOP_SRC}"
-    local BASE_URL="${MOCHI_DESKTOP_RAW_BASE:-https://raw.githubusercontent.com/aos2458/makedistroscript/main/desktop}"
-    log "Downloading mochi-desktop sources from ${BASE_URL}..."
-    for df in mochi-desktop.c font8x16.h stb_truetype.h macos_icons.h apps_macos.h macos_shell.h; do
-      wget -qO "${DESKTOP_SRC}/${df}" "${BASE_URL}/${df}"
-    done
-  fi
-
-  local BLD="${BUILD_DIR}/mochi-desktop"
-  mkdir -p "${BLD}" "${SYSROOT}/usr/bin"
-
-  log "Cross-compiling /usr/bin/mochi-desktop (${TARGET})..."
-  "${TARGET}-gcc" -std=gnu11 ${TARGET_CFLAGS} -Wall -Wextra \
-    -I"${DESKTOP_SRC}" \
-    -o "${SYSROOT}/usr/bin/mochi-desktop" \
-    "${DESKTOP_SRC}/mochi-desktop.c" -lm \
-    >"${BLD}/build.log" 2>&1
-  chmod 0755 "${SYSROOT}/usr/bin/mochi-desktop"
-
-  # Install GLSL shader suite (/System/Library/Shaders + /usr/share/mochi-desktop/shaders)
-  local SHADER_DEST="${SYSROOT}/System/Library/Shaders"
-  mkdir -p "${SHADER_DEST}" "${SYSROOT}/usr/share/mochi-desktop"
-  local BASE_URL="${MOCHI_DESKTOP_RAW_BASE:-https://raw.githubusercontent.com/aos2458/makedistroscript/main/desktop}"
-  for sf in quad.vert.glsl wallpaper.frag.glsl kawase_blur.frag.glsl liquid_glass.frag.glsl; do
-    if [[ -f "${DESKTOP_SRC}/shaders/${sf}" ]]; then
-      cp -f "${DESKTOP_SRC}/shaders/${sf}" "${SHADER_DEST}/${sf}"
-    else
-      wget -qO "${SHADER_DEST}/${sf}" "${BASE_URL}/shaders/${sf}"
-    fi
-  done
-  if [[ -f "${DESKTOP_SRC}/mochi-glsl-host.c" ]]; then
-    cp -f "${DESKTOP_SRC}/mochi-glsl-host.c" "${SHADER_DEST}/mochi-glsl-host.c"
-  else
-    wget -qO "${SHADER_DEST}/mochi-glsl-host.c" "${BASE_URL}/mochi-glsl-host.c" || true
-  fi
-  ln -sfn /System/Library/Shaders "${SYSROOT}/usr/share/mochi-desktop/shaders"
-
-  # Install macOS-compatible /Applications/*.app starter bundles & /usr/bin/open CLI starter
-  local APP_DIR="${SYSROOT}/Applications"
-  mkdir -p "${APP_DIR}"
-  local -a STARTER_APPS=(
-    "Terminal|com.mochios.terminal|Utilities|Terminal"
-    "Finder|com.mochios.finder|System|Finder"
-    "About MochiOS|com.mochios.about|System|AboutMochiOS"
-    "Notes|com.mochios.notes|Productivity|Notes"
-    "Calculator|com.mochios.calculator|Utilities|Calculator"
-    "System Settings|com.mochios.settings|System|SystemSettings"
-    "Activity Monitor|com.mochios.monitor|Utilities|ActivityMonitor"
-    "Clock|com.mochios.clock|Utilities|Clock"
-    "Calendar|com.mochios.calendar|Productivity|Calendar"
-    "Sketch|com.mochios.sketch|Creativity|Sketch"
-  )
-  local spec app_name bundle_id app_cat exec_bin
-  for spec in "${STARTER_APPS[@]}"; do
-    IFS='|' read -r app_name bundle_id app_cat exec_bin <<< "${spec}"
-    mkdir -p "${APP_DIR}/${app_name}.app/Contents/MacOS"
-    cat > "${APP_DIR}/${app_name}.app/Contents/Info.plist" << PLISTEOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key>
-  <string>${app_name}</string>
-  <key>CFBundleIdentifier</key>
-  <string>${bundle_id}</string>
-  <key>CFBundleVersion</key>
-  <string>1.0</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleExecutable</key>
-  <string>${exec_bin}</string>
-  <key>LSApplicationCategoryType</key>
-  <string>${app_cat}</string>
-  <key>MochiBuiltinApp</key>
-  <string>${app_name}</string>
-</dict>
-</plist>
-PLISTEOF
-    cat > "${APP_DIR}/${app_name}.app/Contents/MacOS/${exec_bin}" << APPEXEOF
-#!/usr/bin/bash
-exec /usr/bin/open -a "${app_name}" "\$@"
-APPEXEOF
-    chmod 0755 "${APP_DIR}/${app_name}.app/Contents/MacOS/${exec_bin}"
-  done
-
-  cat > "${SYSROOT}/usr/bin/open" << 'OPENEOF'
-#!/usr/bin/bash
-# MochiOS macOS-compatible Application & File Starter CLI
-set -e
-
-CTL=""
-for cand in /run/mochi-desktop.ctl /tmp/mochi-desktop.ctl; do
-  if [[ -p "${cand}" ]]; then
-    CTL="${cand}"
-    break
-  fi
-done
-
-send_ctl() {
-  if [[ -z "${CTL}" ]]; then
-    echo "open: mochi-desktop is not running (no control pipe at /run/mochi-desktop.ctl)" >&2
-    return 1
-  fi
-  printf '%s\n' "$1" > "${CTL}"
-}
-
-usage() {
-  cat << 'USAGE'
-Usage: open [options] [file | dir | /Applications/<App>.app]
-  -a <App>           Launch application by name (e.g. open -a Calculator)
-  --list             List installed /Applications/*.app bundles
-  --launchpad        Open Launchpad application starter
-  --mission-control  Open Mission Control window overview
-  --control-center   Open Control Center panel
-  --spotlight        Open Spotlight search
-  --lock             Lock screen
-  --rescan           Rescan /Applications/*.app bundles
-  --toast <msg>      Show macOS-style desktop toast notification
-  --wallpaper <0-4>  Switch theme (0=Golden Gate, 1=Sakura, 2=Ocean, 3=Aurora, 4=Obsidian)
-  --glass <0-2>      Switch GLSL glass mode (0=Liquid, 1=Crystal, 2=Frosted)
-  --font <0-3>       Switch TrueType UI font
-USAGE
-}
-
-if [[ $# -eq 0 ]]; then
-  usage
-  exit 0
-fi
-
-case "$1" in
-  -h|--help)
-    usage
-    ;;
-  --list)
-    for app in /Applications/*.app; do
-      [[ -d "${app}" ]] && basename "${app}"
-    done
-    ;;
-  --launchpad)       send_ctl "launchpad" ;;
-  --mission-control) send_ctl "mission" ;;
-  --control-center)  send_ctl "control" ;;
-  --spotlight)       send_ctl "spotlight" ;;
-  --lock)            send_ctl "lock" ;;
-  --rescan)          send_ctl "rescan" ;;
-  --toast)           shift; send_ctl "toast $*" ;;
-  --wallpaper)       shift; send_ctl "wallpaper ${1:-0}" ;;
-  --glass)           shift; send_ctl "glass ${1:-0}" ;;
-  --font)            shift; send_ctl "font ${1:-0}" ;;
-  -a)
-    shift
-    [[ $# -ge 1 ]] || { echo "open: -a requires an application name" >&2; exit 1; }
-    send_ctl "open $1"
-    ;;
-  *)
-    target="$1"
-    if [[ -e "${target}" && "${target}" != /* ]]; then
-      target="$(pwd)/${target}"
-    fi
-    send_ctl "open ${target}"
-    ;;
-esac
-OPENEOF
-  chmod 0755 "${SYSROOT}/usr/bin/open"
-  ln -sfn open "${SYSROOT}/usr/bin/mochi-app"
-
-  log "mochi-desktop + GLSL shaders + /Applications starter bundles complete ✓ ($(du -h "${SYSROOT}/usr/bin/mochi-desktop" | cut -f1))"
-  mark_done "mochi-desktop"
-}
-
-# =============================================================================
 #  STEP 22e — Install System Fonts (Inter Variable, Google Sans, Noto Sans + SF Pro alias/custom slot)
 # =============================================================================
 step_system_fonts() {
@@ -1637,7 +1445,7 @@ San Francisco (SF Pro):
   To use your own licensed Apple SF Pro font files, place SF-Pro.ttf (or
   SF-Pro-Display-Regular.ttf / SF-Pro-Text-Regular.ttf) in this directory,
   or set CUSTOM_FONTS_DIR=/path/to/fonts when running the build script.
-  mochi-desktop automatically detects and loads SF Pro when present.
+  SphereDesktop (lacOS) automatically detects and loads SF Pro via fontconfig.
 EOF
 
   # Copy monospace TTF from host if present (used by SphereDesktop Terminal)
@@ -1898,11 +1706,11 @@ PYBUNDLE
   # Wrapper so sphere-shell logs cleanly while keeping /proc/self/exe = /opt/sphereos/bin/sphere-shell
   cat > "${SP}/bin/mochi-sphere-shell" << 'SHELLEOF'
 #!/usr/bin/bash
-exec /opt/sphereos/bin/sphere-shell "$@" >>/run/sphere-shell.log 2>&1
+exec /opt/sphereos/bin/sphere-shell --blur 0.5 "$@" >>/run/sphere-shell.log 2>&1
 SHELLEOF
   chmod 0755 "${SP}/bin/mochi-sphere-shell"
 
-  # Write MochiOS live launcher for SphereDesktop (lacos) on Weston DRM with automatic mochi-desktop fallback
+  # Write MochiOS live launcher for SphereDesktop (lacOS) on Weston DRM
   cat > "${SP}/bin/mochi-lacos-start" << 'LACOSEOF'
 #!/usr/bin/bash
 set -u
@@ -1924,6 +1732,8 @@ export LIBGL_ALWAYS_SOFTWARE="1"
 export EGL_PLATFORM="wayland"
 export GALLIUM_DRIVER="llvmpipe"
 export MESA_LOADER_DRIVER_OVERRIDE="swrast"
+export LP_NUM_THREADS="$(nproc 2>/dev/null || echo 2)"
+export SPHERE_SW_FAST="1"
 export LIBGL_DRIVERS_PATH="${SP}/rt/dri"
 export GBM_BACKENDS_PATH="${SP}/rt/gbm"
 export __EGL_VENDOR_LIBRARY_DIRS="${SP}/rt/egl_vendor.d"
@@ -1978,8 +1788,8 @@ for ev in /sys/class/input/event*; do
 done
 
 if [[ ! -e /dev/dri/card0 ]]; then
-  echo "[mochi-lacos] No /dev/dri/card0 found — falling back to /usr/bin/mochi-desktop"
-  exec /usr/bin/mochi-desktop
+  echo "[mochi-lacos] ERROR: /dev/dri/card0 not found (DRM/KMS GPU required for lacOS SphereDesktop)."
+  exit 1
 fi
 
 # Start seatd for root DRM master + input access (fallback to libseat builtin if socket unavailable)
@@ -2002,6 +1812,7 @@ cat > "${INI}" << WINI
 [core]
 idle-time=0
 require-input=false
+repaint-window=15
 
 [shell]
 client=${SP}/bin/mochi-sphere-shell
@@ -2023,7 +1834,7 @@ name=Virtual-1
 mode=1280x720
 WINI
 
-# Background watcher: wait until sphere-shell actually renders and sends desktop_ready, then launch apps
+# Background watcher: wait until sphere-shell renders and sends desktop_ready, then open Files
 (
   SOCK="wayland-0"
   for _ in $(seq 1 300); do
@@ -2037,11 +1848,9 @@ WINI
     sleep 0.2
   done
   if [[ -S "${XDG_RUNTIME_DIR}/${SOCK}" ]] && grep -q "weston desktop_ready sent" /run/sphere-shell.log 2>/dev/null; then
-    sleep 1.0
-    WAYLAND_DISPLAY="${SOCK}" "${SP}/bin/sphere-files" >/run/sphere-files.log 2>&1 &
-    sleep 1.0
-    WAYLAND_DISPLAY="${SOCK}" "${SP}/bin/sphere-terminal" >/run/sphere-terminal.log 2>&1 &
-    sleep 2.0
+    sleep 0.5
+    WAYLAND_DISPLAY="${SOCK}" "${SP}/bin/sphere-files" --blur 0.5 >/run/sphere-files.log 2>&1 &
+    sleep 1.5
     echo "--- /run/sphere-shell.log ---"
     tail -n 20 /run/sphere-shell.log 2>/dev/null || true
     echo "--- /run/weston.log (tail) ---"
@@ -2067,15 +1876,47 @@ if [[ ${RC} -ne 0 ]]; then
   tail -n 30 /run/seatd.log 2>/dev/null || true
   tail -n 30 /run/weston.log 2>/dev/null || true
   tail -n 30 /run/sphere-shell.log 2>/dev/null || true
-  if [[ -x /usr/bin/mochi-desktop && -e /dev/fb0 ]]; then
-    echo "[mochi-lacos] Falling back to /usr/bin/mochi-desktop..."
-    exec /usr/bin/mochi-desktop
-  fi
 fi
 exit ${RC}
 LACOSEOF
   chmod 0755 "${SP}/bin/mochi-lacos-start"
   ln -sfn /opt/sphereos/bin/mochi-lacos-start "${SYSROOT}/usr/bin/lacos-desktop"
+
+  # Install /usr/bin/open CLI wired directly to SphereDesktop (lacOS)
+  mkdir -p "${SYSROOT}/usr/bin"
+  cat > "${SYSROOT}/usr/bin/open" << 'OPENEOF'
+#!/usr/bin/bash
+set -e
+SP="/opt/sphereos/bin"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/0}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+export SPHERE_SW_FAST="${SPHERE_SW_FAST:-1}"
+case "${1:-}" in
+  ""|-h|--help)
+    echo "Usage: open [-a files|terminal|settings|displays|screenshot | --launchpad | --mission-control | <path>]"
+    ;;
+  --launchpad)       exec "${SP}/sphere-shell" --send launchpad ;;
+  --mission-control) exec "${SP}/sphere-shell" --send mission-control ;;
+  -a)
+    shift
+    app="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+    shift || true
+    case "${app}" in
+      files|finder) exec "${SP}/sphere-files" --blur 0.5 "$@" & ;;
+      terminal)     exec "${SP}/sphere-terminal" --blur 0.5 "$@" & ;;
+      settings|"system settings") exec "${SP}/sphere-settings" --blur 0.5 "$@" & ;;
+      displays)     exec "${SP}/sphere-displays" "$@" ;;
+      screenshot)   exec "${SP}/sphere-screenshot" "$@" ;;
+      *)            echo "open: unknown SphereDesktop app '${app}'" >&2; exit 1 ;;
+    esac
+    ;;
+  *)
+    exec "${SP}/sphere-files" --blur 0.5 "$1" &
+    ;;
+esac
+OPENEOF
+  chmod 0755 "${SYSROOT}/usr/bin/open"
+  ln -sfn open "${SYSROOT}/usr/bin/mochi-app"
 
   log "SphereDesktop (arizkami/lacos) + Weston Wayland runtime complete ✓ ($(du -sh "${SP}" | cut -f1))"
   mark_done "lacos-sphere"
@@ -2210,28 +2051,16 @@ int main(void) {
         }
     }
 
-    if (!has_cmdline_flag("mochi.nogui=1")) {
-        if (!has_cmdline_flag("mochi.desktop=fb") &&
-            access("/opt/sphereos/bin/mochi-lacos-start", X_OK) == 0 &&
-            access("/dev/dri/card0", R_OK | W_OK) == 0) {
-            pid_t gui = fork();
-            if (gui == 0) {
-                setsid();
-                char *gargv[] = { "/opt/sphereos/bin/mochi-lacos-start", NULL };
-                execv(gargv[0], gargv);
-                perror("execv /opt/sphereos/bin/mochi-lacos-start");
-                _exit(127);
-            }
-        } else if (access("/dev/fb0", R_OK | W_OK) == 0 &&
-                   access("/usr/bin/mochi-desktop", X_OK) == 0) {
-            pid_t gui = fork();
-            if (gui == 0) {
-                setsid();
-                char *gargv[] = { "/usr/bin/mochi-desktop", NULL };
-                execv(gargv[0], gargv);
-                perror("execv /usr/bin/mochi-desktop");
-                _exit(127);
-            }
+    if (!has_cmdline_flag("mochi.nogui=1") &&
+        access("/opt/sphereos/bin/mochi-lacos-start", X_OK) == 0 &&
+        access("/dev/dri/card0", R_OK | W_OK) == 0) {
+        pid_t gui = fork();
+        if (gui == 0) {
+            setsid();
+            char *gargv[] = { "/opt/sphereos/bin/mochi-lacos-start", NULL };
+            execv(gargv[0], gargv);
+            perror("execv /opt/sphereos/bin/mochi-lacos-start");
+            _exit(127);
         }
     }
 
@@ -2401,6 +2230,7 @@ step_build_iso() {
       --enable VIRTIO \
       --enable VIRTIO_PCI \
       --enable VIRTIO_BLK \
+      --enable VIRTIO_INPUT \
       --enable SCSI_VIRTIO \
       --enable SERIAL_8250 \
       --enable SERIAL_8250_CONSOLE \
@@ -2451,23 +2281,18 @@ step_build_iso() {
     ln -sfn /boot/vmlinuz "${ISO_STAGING}/System/Library/Kernel/vmlinuz"
   fi
 
-  # 3. Write GRUB boot configuration (enables 1280x720x32 VBE/GOP framebuffer for mochi-desktop)
+  # 3. Write GRUB boot configuration (SphereDesktop lacOS default + serial/text shell)
   cat > "${ISO_STAGING}/boot/grub/grub.cfg" << EOF
 insmod all_video
 insmod gfxterm
 set gfxmode=1280x720x32,1024x768x32,1024x768x24,auto
 set gfxpayload=1280x720x32,1024x768x32,1024x768x24,auto
-set timeout=3
+set timeout=2
 set default=0
 
-menuentry "${ISO_LABEL} SphereDesktop (lacos / Golden Gate)" {
+menuentry "${ISO_LABEL} SphereDesktop (lacOS / Golden Gate)" {
     set gfxpayload=1280x720x32,1024x768x32,1024x768x24,auto
     linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init video=1280x720-32 console=tty0 console=ttyS0,115200
-}
-
-menuentry "${ISO_LABEL} Native Framebuffer Desktop (mochi-desktop)" {
-    set gfxpayload=1280x720x32,1024x768x32,1024x768x24,auto
-    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init mochi.desktop=fb video=1280x720-32 console=tty0 console=ttyS0,115200
 }
 
 menuentry "${ISO_LABEL} Shell Only (Text / Serial)" {
@@ -2520,7 +2345,6 @@ main() {
   run_step "15-22-userland"     step_userland_parallel
   run_step "22b-fastfetch"      step_fastfetch
   run_step "22c-linux-firmware" step_linux_firmware
-  run_step "22d-mochi-desktop"  step_mochi_desktop
   run_step "22e-system-fonts"   step_system_fonts
   run_step "22f-lacos-sphere"   step_lacos_sphere
   run_step "23-finalize-layout" step_finalize_layout

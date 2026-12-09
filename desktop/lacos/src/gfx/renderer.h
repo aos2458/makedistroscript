@@ -97,6 +97,7 @@ public:
     void popClip();
     void setOpacity(float o) { flush(); opacity_ = o; }
     float opacity() const { return opacity_; }
+    bool isSoftwareGL() const { return swFast_; }
 
     // Text glyph quads are batched and flushed before the next non-text draw.
     void setAtlas(GLuint tex) { atlas_ = tex; }
@@ -126,6 +127,7 @@ private:
     RenderTarget scene_, wall_, sharp_;
     RenderTarget halfA_, halfB_, quarterA_, quarterB_;   // light / heavy blur + scratch
     float blurScale_ = 1.0f;
+    bool swFast_ = false;
     int pw_ = 0, ph_ = 0;
     float w_ = 0, h_ = 0, scale_ = 1, opacity_ = 1;
     float ox_ = 0, oy_ = 0, sw_ = 0, sh_ = 0;   // origin on the screen, screen size (0 = own size)

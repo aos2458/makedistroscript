@@ -102,6 +102,7 @@ private:
         std::vector<ui::Hit> hits;
         float lastFrame = 0;
         bool dumped = false;               // SPHERE_DUMP_DIR
+        bool backdropValid = false;        // cached blurred wallpaper backdrop for PDock/POverlay
     };
     Rect hitRect(const std::string& id) const;
 
