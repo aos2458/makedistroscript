@@ -1895,6 +1895,13 @@ PYBUNDLE
     fi
   done
 
+  # Wrapper so sphere-shell logs cleanly while keeping /proc/self/exe = /opt/sphereos/bin/sphere-shell
+  cat > "${SP}/bin/mochi-sphere-shell" << 'SHELLEOF'
+#!/usr/bin/bash
+exec /opt/sphereos/bin/sphere-shell "$@" >>/run/sphere-shell.log 2>&1
+SHELLEOF
+  chmod 0755 "${SP}/bin/mochi-sphere-shell"
+
   # Write MochiOS live launcher for SphereDesktop (lacos) on Weston DRM with automatic mochi-desktop fallback
   cat > "${SP}/bin/mochi-lacos-start" << 'LACOSEOF'
 #!/usr/bin/bash
@@ -1926,8 +1933,15 @@ if [[ -f "${SP}/rt/gdk-pixbuf/loaders.cache" ]]; then
   export GDK_PIXBUF_MODULE_FILE="${SP}/rt/gdk-pixbuf/loaders.cache"
 fi
 
+if ! mkdir -p /root/.config/sphereos 2>/dev/null; then
+  export HOME="/tmp/mochi-home"
+  export XDG_CONFIG_HOME="${HOME}/.config"
+  export XDG_DATA_HOME="${HOME}/.local/share"
+  export XDG_STATE_HOME="${HOME}/.local/state"
+fi
 mkdir -p "${XDG_RUNTIME_DIR}" /run/udev/data /tmp/fontconfig \
-         /root/.config/sphereos /root/.local/state/sphereos /root/Desktop /root/Documents /root/Downloads
+         "${XDG_CONFIG_HOME}/sphereos" "${XDG_STATE_HOME}/sphereos" \
+         "${HOME}/Desktop" "${HOME}/Documents" "${HOME}/Downloads"
 chmod 0700 "${XDG_RUNTIME_DIR}"
 
 # Seed minimal udev database entries so libudev/libinput/Weston DRM discover card0 + evdev without udevd
@@ -1982,7 +1996,7 @@ idle-time=0
 require-input=false
 
 [shell]
-client=${SP}/bin/sphere-shell
+client=${SP}/bin/mochi-sphere-shell
 panel-position=top
 locking=false
 animation=none
@@ -1999,20 +2013,28 @@ WINI
 # Background watcher: launch starter apps & announce ready once Weston + sphere-shell come up
 (
   SOCK="wayland-0"
-  for _ in $(seq 1 160); do
+  for _ in $(seq 1 200); do
     [[ -S "${XDG_RUNTIME_DIR}/${SOCK}" ]] && break
     sleep 0.1
   done
-  for _ in $(seq 1 160); do
+  for _ in $(seq 1 200); do
     [[ -S "${XDG_RUNTIME_DIR}/sphere-shell-${SOCK}.sock" ]] && break
     sleep 0.1
   done
   if [[ -S "${XDG_RUNTIME_DIR}/${SOCK}" && -S "${XDG_RUNTIME_DIR}/sphere-shell-${SOCK}.sock" ]]; then
     WAYLAND_DISPLAY="${SOCK}" "${SP}/bin/sphere-files" >/run/sphere-files.log 2>&1 &
-    sleep 0.5
+    sleep 0.6
     WAYLAND_DISPLAY="${SOCK}" "${SP}/bin/sphere-terminal" >/run/sphere-terminal.log 2>&1 &
-    sleep 1.0
+    sleep 1.2
     echo "LACOS_DESKTOP_READY ${SOCK} (weston+sphere-shell) theme=Golden Gate"
+  else
+    echo "[mochi-lacos] Timed out waiting for sphere-shell socket!"
+    echo "--- /run/weston.log ---"
+    tail -n 30 /run/weston.log 2>/dev/null || true
+    echo "--- /run/sphere-shell.log ---"
+    tail -n 30 /run/sphere-shell.log 2>/dev/null || true
+    echo "--- /run/seatd.log ---"
+    tail -n 20 /run/seatd.log 2>/dev/null || true
   fi
 ) &
 
@@ -2023,6 +2045,7 @@ RC=$?
 if [[ ${RC} -ne 0 ]]; then
   echo "[mochi-lacos] Weston exited with code ${RC} — tail of /run/weston.log:"
   tail -n 30 /run/weston.log 2>/dev/null || true
+  tail -n 30 /run/sphere-shell.log 2>/dev/null || true
   if [[ -x /usr/bin/mochi-desktop && -e /dev/fb0 ]]; then
     echo "[mochi-lacos] Falling back to /usr/bin/mochi-desktop..."
     exec /usr/bin/mochi-desktop
@@ -2131,6 +2154,8 @@ int main(void) {
     safe_mount("sysfs", "/sys", "sysfs", 0);
     safe_mount("tmpfs", "/run", "tmpfs", 0);
     safe_mount("tmpfs", "/tmp", "tmpfs", 0);
+    safe_mkdir("/root", 0700);
+    safe_mount("tmpfs", "/root", "tmpfs", 0);
     safe_mkdir("/dev/pts", 0755);
     safe_mount("devpts", "/dev/pts", "devpts", 0);
 
