@@ -491,13 +491,13 @@ static void poll_desktop_ipc(void) {
 static void get_menubar_right_layout(const char *clk_s, const char *ram_s,
                                      int *x_ram, int *x_sr, int *x_cc, int *x_clk) {
     int clk_w = ui_text_width(clk_s);
-    int cc_w  = ui_text_width("Control");
-    int sr_w  = ui_text_width("Search");
+    int cc_w  = ui_text_width("Control") + 18;
+    int sr_w  = ui_text_width("Search") + 17;
     int ram_w = ui_text_width(ram_s);
     *x_clk = fb_w - clk_w - 14;
-    *x_cc  = *x_clk - cc_w - 18;
-    *x_sr  = *x_cc  - sr_w - 18;
-    *x_ram = *x_sr  - ram_w - 18;
+    *x_cc  = *x_clk - cc_w - 16;
+    *x_sr  = *x_cc  - sr_w - 16;
+    *x_ram = *x_sr  - ram_w - 16;
 }
 
 /* ─── Multi-Menu Top Menu Bar Dropdowns ───────────────────────────────────── */
@@ -657,13 +657,12 @@ static void draw_launchpad(void) {
         bool hov = (mouse_x >= tx && mouse_x < tx + tile_w && mouse_y >= ty && mouse_y < ty + tile_h);
 
         fill_frosted_rect(tx, ty, tile_w, tile_h, 16, hov ? 0xD4322648u : 0xA81D162Au);
-        if (hov) stroke_rounded_rect(tx, ty, tile_w, tile_h, 16, COL_SAKURA);
+        if (hov) stroke_rounded_rect(tx, ty, tile_w, tile_h, 16, theme_accent());
 
-        /* Centered macOS rounded squircle icon */
+        /* Centered macOS full vector squircle icon */
         int ix = tx + (tile_w - 54) / 2, iy = ty + 12;
-        fill_rounded_rect(ix, iy, 54, 54, 14, col_bg);
-        stroke_rounded_rect(ix, iy, 54, 54, 14, 0x60FFFFFFu);
-        draw_text(ix + (54 - ui_text_width(gl)) / 2, iy + 18, gl, COL_TEXT_HI);
+        if (i < APP_COUNT) draw_macos_app_icon(starter_apps[i].app, ix, iy, 54);
+        else draw_custom_bundle_icon(ix, iy, 54, col_bg, gl);
 
         set_clip(tx + 4, ty + 72, tile_w - 8, 40);
         int nw = ui_text_width(name);
@@ -794,13 +793,10 @@ static void draw_app_switcher(void) {
         int iy = py + 16;
         bool sel = (ai == switcher_idx);
         if (sel) {
-            fill_rounded_rect(ix - 6, iy - 6, 64, 64, 15, 0x55F9A8C9u);
-            stroke_rounded_rect(ix - 6, iy - 6, 64, 64, 15, COL_SAKURA);
+            fill_rounded_rect(ix - 6, iy - 6, 64, 64, 15, (theme_accent() & 0x00FFFFFFu) | 0x55000000u);
+            stroke_rounded_rect(ix - 6, iy - 6, 64, 64, 15, theme_accent());
         }
-        fill_rounded_rect(ix, iy, 52, 52, 13, starter_apps[ai].color);
-        stroke_rounded_rect(ix, iy, 52, 52, 13, 0x60FFFFFFu);
-        draw_text(ix + (52 - ui_text_width(starter_apps[ai].glyph)) / 2, iy + 17,
-                  starter_apps[ai].glyph, COL_TEXT_HI);
+        draw_macos_app_icon(ai, ix, iy, 52);
     }
 
     const char *sel_name = (switcher_idx >= 0 && switcher_idx < APP_COUNT)
@@ -811,13 +807,13 @@ static void draw_app_switcher(void) {
 /* ─── Control Center (Top-Right Floating Liquid Glass Panel) ──────────────── */
 static void draw_control_center(void) {
     if (!control_center_open) return;
-    int cw = 324, ch = 356;
+    int cw = 348, ch = 356;
     int cx = fb_w - cw - 12, cy = MENUBAR_H + 8;
     draw_shadow(cx, cy, cw, ch, 16, 12);
     fill_frosted_rect(cx, cy, cw, ch, 16, 0xDF1B1528u);
 
     draw_text(cx + 16, cy + 12, "Control Center", COL_TEXT_HI);
-    draw_text(cx + cw - 102, cy + 12, "MochiOS", COL_SAKURA);
+    draw_text(cx + cw - ui_text_width("Golden Gate") - 16, cy + 12, "Golden Gate", theme_accent());
 
     /* 4 Quick Action Tiles (2x2) */
     const char *qnames[4] = { "Launchpad", "Mission Ctrl", "Lock Screen", "Settings" };
@@ -825,7 +821,7 @@ static void draw_control_center(void) {
     for (int i = 0; i < 4; i++) {
         int qx = cx + 14 + (i % 2) * (qw + 12);
         int qy = cy + 38 + (i / 2) * 38;
-        fill_rounded_rect(qx, qy, qw, 30, 8, (i == 0) ? 0x66F9A8C9u : COL_PANEL_BG);
+        fill_rounded_rect(qx, qy, qw, 30, 8, (i == 0) ? ((theme_accent() & 0x00FFFFFFu) | 0x66000000u) : COL_PANEL_BG);
         stroke_rounded_rect(qx, qy, qw, 30, 8, COL_BORDER);
         draw_text(qx + (qw - ui_text_width(qnames[i])) / 2, qy + 7, qnames[i], COL_TEXT_HI);
     }
@@ -850,20 +846,20 @@ static void draw_control_center(void) {
     for (int i = 0; i < UI_FONT_COUNT; i++) {
         int px = cx + 14 + i * (fw + 6);
         bool sel = (active_font == i);
-        fill_rounded_rect(px, fy + 22, fw, 26, 7, sel ? COL_SAKURA : COL_PANEL_BG);
+        fill_rounded_rect(px, fy + 22, fw, 26, 7, sel ? theme_accent() : COL_PANEL_BG);
         if (!sel) stroke_rounded_rect(px, fy + 22, fw, 26, 7, COL_BORDER);
         draw_text(px + (fw - ui_text_width(ui_fonts[i].pill)) / 2, fy + 27,
                   ui_fonts[i].pill, sel ? 0xFF171321u : COL_TEXT_HI);
     }
 
-    /* Wallpaper Theme row */
+    /* Wallpaper Theme row (5 pills: Golden, Sakura, Ocean, Aurora, Obsidian) */
     int wy = fy + 60;
-    draw_text(cx + 16, wy, "Wallpaper Theme", COL_TEXT_DIM);
-    int ww = (cw - 46) / WALL_THEME_COUNT;
+    draw_text(cx + 16, wy, "Theme Edition", COL_TEXT_DIM);
+    int ww = (cw - 28 - (WALL_THEME_COUNT - 1) * 5) / WALL_THEME_COUNT;
     for (int i = 0; i < WALL_THEME_COUNT; i++) {
-        int px = cx + 14 + i * (ww + 6);
+        int px = cx + 14 + i * (ww + 5);
         bool sel = (wall_theme == i);
-        fill_rounded_rect(px, wy + 22, ww, 26, 7, sel ? COL_LAVENDER : COL_PANEL_BG);
+        fill_rounded_rect(px, wy + 22, ww, 26, 7, sel ? theme_accent() : COL_PANEL_BG);
         if (!sel) stroke_rounded_rect(px, wy + 22, ww, 26, 7, COL_BORDER);
         draw_text(px + (ww - ui_text_width(wall_theme_short[i])) / 2, wy + 27,
                   wall_theme_short[i], sel ? 0xFF171321u : COL_TEXT_HI);
@@ -879,11 +875,11 @@ static void draw_control_center(void) {
     int bfill = (int)((float)sl_w * ((display_brightness - 0.55f) / 0.45f));
     if (bfill < 12) bfill = 12;
     if (bfill > sl_w) bfill = sl_w;
-    fill_rounded_rect(cx + 16, by + 24, bfill, 12, 6, COL_SAKURA);
+    fill_rounded_rect(cx + 16, by + 24, bfill, 12, 6, theme_accent());
 }
 
 static bool handle_control_center_click(int x, int y) {
-    int cw = 324, ch = 356;
+    int cw = 348, ch = 356;
     int cx = fb_w - cw - 12, cy = MENUBAR_H + 8;
     if (x < cx || x >= cx + cw || y < cy || y >= cy + ch) {
         control_center_open = false;
@@ -921,10 +917,10 @@ static bool handle_control_center_click(int x, int y) {
         }
     }
     int wy = fy + 60;
-    int ww = (cw - 46) / WALL_THEME_COUNT;
+    int ww = (cw - 28 - (WALL_THEME_COUNT - 1) * 5) / WALL_THEME_COUNT;
     if (y >= wy + 22 && y < wy + 48) {
         for (int i = 0; i < WALL_THEME_COUNT; i++) {
-            int px = cx + 14 + i * (ww + 6);
+            int px = cx + 14 + i * (ww + 5);
             if (x >= px && x < px + ww) { set_wallpaper_theme(i); return true; }
         }
     }
@@ -980,11 +976,9 @@ static void draw_mission_control(void) {
         if (hov) stroke_rounded_rect(cx, cy, card_w, card_h, 14, COL_SAKURA);
 
         /* Badge + title + close button */
-        fill_rounded_rect(cx + 16, cy + 18, 44, 44, 11, starter_apps[wi].color);
-        draw_text(cx + 16 + (44 - ui_text_width(starter_apps[wi].glyph)) / 2, cy + 32,
-                  starter_apps[wi].glyph, COL_TEXT_HI);
+        draw_macos_app_icon(wi, cx + 16, cy + 18, 44);
         draw_text(cx + 72, cy + 22, wins[wi].title, COL_TEXT_HI);
-        draw_text(cx + 72, cy + 44, wins[wi].minimized ? "Minimized (click to restore)" : "Active Window", COL_SAKURA);
+        draw_text(cx + 72, cy + 44, wins[wi].minimized ? "Minimized (click to restore)" : "Active Window", theme_accent());
 
         /* Close [x] badge */
         fill_rounded_rect(cx + card_w - 34, cy + 14, 22, 22, 6, 0xAA6A2538u);
@@ -1054,17 +1048,16 @@ static void draw_lock_screen(void) {
     draw_text_s((fb_w - cw) / 2, fb_h / 4 - 24, clk, COL_TEXT_HI, 4);
     draw_text((fb_w - ui_text_width(dstr)) / 2, fb_h / 4 + 54, dstr, COL_SAKURA);
 
-    /* Avatar glass pill */
-    int pw = 320, ph = 112, px = (fb_w - pw) / 2, py = fb_h / 2 + 12;
+    /* Avatar glass pill + padlock */
+    draw_padlock_icon(fb_w / 2, fb_h / 4 - 46, theme_accent());
+    int pw = 330, ph = 122, px = (fb_w - pw) / 2, py = fb_h / 2 + 8;
     draw_shadow(px, py, pw, ph, 18, 12);
     fill_frosted_rect(px, py, pw, ph, 18, 0xCC1E172Cu);
-    draw_circle(px + pw / 2, py + 34, 20, COL_SAKURA);
-    draw_circle(px + pw / 2 - 6, py + 32, 2, 0xFF171321u);
-    draw_circle(px + pw / 2 + 6, py + 32, 2, 0xFF171321u);
-    const char *u = "root@MochiOS";
+    draw_macos_app_icon(APP_SYSTEM, px + (pw - 44) / 2, py + 12, 44);
+    const char *u = "root@MochiOS  (Golden Gate)";
     const char *h = "Click anywhere or press Enter to unlock";
-    draw_text(px + (pw - ui_text_width(u)) / 2, py + 62, u, COL_TEXT_HI);
-    draw_text(px + (pw - ui_text_width(h)) / 2, py + 84, h, COL_TEXT_MID);
+    draw_text(px + (pw - ui_text_width(u)) / 2, py + 66, u, COL_TEXT_HI);
+    draw_text(px + (pw - ui_text_width(h)) / 2, py + 90, h, COL_TEXT_MID);
 }
 
 static const char *ctx_items[7] = {

@@ -929,51 +929,198 @@ static void draw_text(int x, int y, const char *s, uint32_t argb) {
     }
 }
 
-/* ─── Procedural Twilight Sakura Wallpaper ────────────────────────────────── */
+/* ─── Procedural Golden Gate & Multi-Theme Wallpaper Renderer ─────────────── */
 static void render_wallpaper(void) {
-    /* 4 procedural GLSL-parity themes: 0=Twilight Sakura, 1=Midnight Ocean, 2=Aurora Mint, 3=Obsidian Rose */
-    static const float orb1_rgb[4][3] = {
-        {145.0f,  62.0f,  96.0f}, { 38.0f, 118.0f, 178.0f}, { 36.0f, 152.0f, 128.0f}, {152.0f,  42.0f,  86.0f}
-    };
-    static const float orb2_rgb[4][3] = {
-        { 76.0f,  52.0f, 128.0f}, { 32.0f,  72.0f, 148.0f}, { 64.0f,  92.0f, 156.0f}, { 88.0f,  34.0f,  72.0f}
-    };
-    static const float orb3_rgb[4][3] = {
-        { 24.0f,  68.0f,  76.0f}, { 18.0f,  98.0f, 118.0f}, { 98.0f,  58.0f, 126.0f}, { 46.0f,  28.0f,  58.0f}
-    };
-    int th = (wall_theme >= 0 && wall_theme < 4) ? wall_theme : 0;
+    /* 5 procedural GLSL-parity themes:
+       0=Golden Gate (default), 1=Twilight Sakura, 2=Midnight Ocean, 3=Aurora Mint, 4=Obsidian Rose */
+    int th = (wall_theme >= 0 && wall_theme < 5) ? wall_theme : 0;
     float br = display_brightness;
 
-    for (int y = 0; y < fb_h; y++) {
-        float ny = (float)y / (float)(fb_h > 1 ? fb_h - 1 : 1);
-        for (int x = 0; x < fb_w; x++) {
-            float nx = (float)x / (float)(fb_w > 1 ? fb_w - 1 : 1);
-            float r = (th == 1 ? 10.0f : (th == 2 ? 12.0f : 18.0f)) + 30.0f * ny + 16.0f * sinf(nx * 3.14159f) * (1.0f - ny * 0.4f);
-            float g = (th == 1 ? 18.0f : (th == 2 ? 22.0f : 14.0f)) + 19.0f * ny + 12.0f * (1.0f - nx) * ny;
-            float b = (th == 1 ? 42.0f : (th == 2 ? 36.0f : 32.0f)) + 36.0f * (1.0f - ny * 0.5f) + 22.0f * nx * (1.0f - ny);
+    if (th == 0) {
+        /* ── Golden Gate Edition: San Francisco Bay Sunset & Suspension Bridge ── */
+        for (int y = 0; y < fb_h; y++) {
+            float ny = (float)y / (float)(fb_h > 1 ? fb_h - 1 : 1);
+            for (int x = 0; x < fb_w; x++) {
+                float nx = (float)x / (float)(fb_w > 1 ? fb_w - 1 : 1);
+                float r, g, b;
 
-            float dx1 = nx - 0.78f, dy1 = ny - 0.26f;
-            float d1 = expf(-(dx1 * dx1 * 7.0f + dy1 * dy1 * 12.0f));
-            r += d1 * orb1_rgb[th][0]; g += d1 * orb1_rgb[th][1]; b += d1 * orb1_rgb[th][2];
+                if (ny < 0.64f) {
+                    /* Twilight indigo zenith -> warm plum-amber -> golden peach horizon */
+                    float sy = ny / 0.64f;
+                    float sy2 = sy * sy;
+                    r = 18.0f + 98.0f * sy + 112.0f * sy2 * sy;
+                    g = 24.0f + 46.0f * sy + 88.0f * sy2 * sy;
+                    b = 58.0f + 36.0f * sinf(sy * 3.14159f) - 18.0f * sy2;
 
-            float dx2 = nx - 0.22f, dy2 = ny - 0.62f;
-            float d2 = expf(-(dx2 * dx2 * 6.0f + dy2 * dy2 * 10.0f));
-            r += d2 * orb2_rgb[th][0]; g += d2 * orb2_rgb[th][1]; b += d2 * orb2_rgb[th][2];
+                    /* Radiant setting sun behind the center span */
+                    float sdx = (nx - 0.50f) * 1.55f;
+                    float sdy = (ny - 0.55f) * 2.10f;
+                    float sun_halo = expf(-(sdx * sdx * 3.8f + sdy * sdy * 6.5f));
+                    float sun_core = expf(-(sdx * sdx * 34.0f + sdy * sdy * 56.0f));
+                    r += sun_halo * 95.0f + sun_core * 110.0f;
+                    g += sun_halo * 56.0f + sun_core * 94.0f;
+                    b += sun_halo * 22.0f + sun_core * 58.0f;
 
-            float dx3 = nx - 0.68f, dy3 = ny - 0.85f;
-            float d3 = expf(-(dx3 * dx3 * 8.0f + dy3 * dy3 * 16.0f));
-            r += d3 * orb3_rgb[th][0]; g += d3 * orb3_rgb[th][1]; b += d3 * orb3_rgb[th][2];
+                    /* Atmospheric warm dusk cloud streaks */
+                    float cloud = sinf(nx * 7.5f + ny * 4.0f) * sinf(nx * 3.1f - ny * 8.5f);
+                    float cband = expf(-powf((ny - 0.34f) * 6.0f, 2.0f)) * (cloud * 0.5f + 0.5f);
+                    r += cband * 36.0f; g += cband * 18.0f; b += cband * 20.0f;
 
-            float wave = sinf(nx * 5.2f + ny * 2.1f) * 0.5f + 0.5f;
-            float band = expf(-powf((ny - (0.48f + 0.10f * sinf(nx * 4.0f))), 2.0f) * 90.0f);
-            r += band * wave * 40.0f;
-            g += band * wave * 24.0f;
-            b += band * wave * 40.0f;
+                    /* Marin Headlands & Presidio distant mountain ridge silhouette */
+                    float hill_l = 0.545f + 0.045f * sinf(nx * 9.0f) + 0.030f * cosf(nx * 19.0f);
+                    float hill_r = 0.565f + 0.032f * sinf(nx * 11.0f + 1.4f);
+                    float valley = expf(-powf((nx - 0.50f) * 4.2f, 2.0f)) * 0.065f;
+                    float ridge = ((nx < 0.50f) ? hill_l : hill_r) + valley;
+                    if (ny > ridge) {
+                        float hd = (ny - ridge) * 14.0f;
+                        if (hd > 1.0f) hd = 1.0f;
+                        r = r * (1.0f - hd * 0.68f) + 26.0f * hd;
+                        g = g * (1.0f - hd * 0.72f) + 20.0f * hd;
+                        b = b * (1.0f - hd * 0.62f) + 38.0f * hd;
+                    }
+                } else {
+                    /* Pacific Bay water with sunset shimmer & tower reflections */
+                    float wy = (ny - 0.64f) / 0.36f;
+                    r = 46.0f * (1.0f - wy * 0.65f) + 14.0f;
+                    g = 38.0f * (1.0f - wy * 0.55f) + 18.0f;
+                    b = 64.0f * (1.0f - wy * 0.42f) + 28.0f;
 
-            int ir = (int)(r * br); if (ir > 255) ir = 255; if (ir < 0) ir = 0;
-            int ig = (int)(g * br); if (ig > 255) ig = 255; if (ig < 0) ig = 0;
-            int ib = (int)(b * br); if (ib > 255) ib = 255; if (ib < 0) ib = 0;
-            wallpaper[y * fb_w + x] = 0xFF000000u | ((uint32_t)ir << 16) | ((uint32_t)ig << 8) | (uint32_t)ib;
+                    /* Sun path shimmer across bay water ripples */
+                    float ripple = 0.55f + 0.45f * sinf(ny * 170.0f + sinf(nx * 26.0f) * 2.2f);
+                    float sp = expf(-powf((nx - 0.50f) * (6.5f - wy * 2.4f), 2.0f)) * (1.0f - wy * 0.45f);
+                    r += sp * ripple * 142.0f;
+                    g += sp * ripple * 82.0f;
+                    b += sp * ripple * 34.0f;
+
+                    /* Soft International Orange tower reflections in water */
+                    float tr1 = expf(-powf((nx - 0.28f) * 42.0f, 2.0f)) * (1.0f - wy * 0.6f) * ripple;
+                    float tr2 = expf(-powf((nx - 0.72f) * 42.0f, 2.0f)) * (1.0f - wy * 0.6f) * ripple;
+                    r += (tr1 + tr2) * 74.0f;
+                    g += (tr1 + tr2) * 24.0f;
+                    b += (tr1 + tr2) * 16.0f;
+                }
+
+                /* Soft coastal Marin fog band along the bay waterline */
+                float fog = expf(-powf((ny - 0.63f) * 18.0f, 2.0f)) *
+                            (0.45f + 0.55f * (sinf(nx * 6.2f) * 0.5f + 0.5f));
+                r += fog * 32.0f; g += fog * 26.0f; b += fog * 28.0f;
+
+                /* ── Iconic Golden Gate Bridge Art-Deco Structure ── */
+                bool is_bridge = false;
+                float rim_sun = 0.0f;
+                const float t1 = 0.28f, t2 = 0.72f, t_top = 0.22f, deck_y = 0.585f;
+
+                /* Twin stepped Art-Deco suspension towers + cross-bracing portals */
+                for (int ti = 0; ti < 2; ti++) {
+                    float tx = (ti == 0) ? t1 : t2;
+                    float adx = fabsf(nx - tx);
+                    if (ny >= t_top && ny <= 0.655f) {
+                        float step_w = (ny < 0.30f) ? 0.011f : ((ny < 0.42f) ? 0.014f : 0.017f);
+                        float leg_off = step_w * 0.62f;
+                        float leg_half = 0.0046f;
+                        bool in_leg = (fabsf(adx - leg_off) < leg_half);
+                        bool in_brace = (adx < step_w) &&
+                            (fabsf(ny - 0.245f) < 0.010f ||
+                             fabsf(ny - 0.355f) < 0.009f ||
+                             fabsf(ny - 0.465f) < 0.009f ||
+                             fabsf(ny - 0.565f) < 0.008f);
+                        if (in_leg || in_brace) {
+                            is_bridge = true;
+                            /* Sunlit inner edge facing center sun */
+                            float sun_side = (ti == 0) ? (nx - tx) : (tx - nx);
+                            if (sun_side > 0.0f) rim_sun = 1.0f;
+                        }
+                    }
+                }
+
+                /* Horizontal roadway deck + lower truss */
+                if (fabsf(ny - deck_y) < 0.0085f) {
+                    is_bridge = true;
+                    if (ny < deck_y) rim_sun = 0.7f;
+                }
+
+                /* Sweeping parabolic main suspension cables */
+                float cable_y;
+                if (nx < t1) {
+                    float u = (t1 - nx) / t1;
+                    cable_y = t_top + u * u * (deck_y - t_top);
+                } else if (nx > t2) {
+                    float u = (nx - t2) / (1.0f - t2);
+                    cable_y = t_top + u * u * (deck_y - t_top);
+                } else {
+                    float u = (nx - 0.50f) / (0.50f - t1);
+                    cable_y = t_top + (1.0f - u * u) * ((deck_y - 0.038f) - t_top);
+                }
+                if (fabsf(ny - cable_y) < 0.0042f) {
+                    is_bridge = true;
+                    rim_sun = 0.85f;
+                }
+
+                /* Vertical suspender cables connecting main cable to roadway deck */
+                if (ny > cable_y && ny < deck_y && (nx > 0.04f && nx < 0.96f)) {
+                    float sp_x = fmodf(nx * 56.0f, 1.0f);
+                    if (sp_x < 0.09f) {
+                        is_bridge = true;
+                        rim_sun = 0.35f;
+                    }
+                }
+
+                if (is_bridge) {
+                    /* Authentic International Orange (#C0362C -> sunlit #F26B48) */
+                    r = 168.0f + rim_sun * 72.0f;
+                    g = 48.0f  + rim_sun * 44.0f;
+                    b = 34.0f  + rim_sun * 22.0f;
+                }
+
+                int ir = (int)(r * br); if (ir > 255) ir = 255; if (ir < 0) ir = 0;
+                int ig = (int)(g * br); if (ig > 255) ig = 255; if (ig < 0) ig = 0;
+                int ib = (int)(b * br); if (ib > 255) ib = 255; if (ib < 0) ib = 0;
+                wallpaper[y * fb_w + x] = 0xFF000000u | ((uint32_t)ir << 16) | ((uint32_t)ig << 8) | (uint32_t)ib;
+            }
+        }
+    } else {
+        /* 4 Classic Silk Themes: 1=Twilight Sakura, 2=Midnight Ocean, 3=Aurora Mint, 4=Obsidian Rose */
+        int ci = th - 1;
+        static const float orb1_rgb[4][3] = {
+            {145.0f,  62.0f,  96.0f}, { 38.0f, 118.0f, 178.0f}, { 36.0f, 152.0f, 128.0f}, {152.0f,  42.0f,  86.0f}
+        };
+        static const float orb2_rgb[4][3] = {
+            { 76.0f,  52.0f, 128.0f}, { 32.0f,  72.0f, 148.0f}, { 64.0f,  92.0f, 156.0f}, { 88.0f,  34.0f,  72.0f}
+        };
+        static const float orb3_rgb[4][3] = {
+            { 24.0f,  68.0f,  76.0f}, { 18.0f,  98.0f, 118.0f}, { 98.0f,  58.0f, 126.0f}, { 46.0f,  28.0f,  58.0f}
+        };
+        for (int y = 0; y < fb_h; y++) {
+            float ny = (float)y / (float)(fb_h > 1 ? fb_h - 1 : 1);
+            for (int x = 0; x < fb_w; x++) {
+                float nx = (float)x / (float)(fb_w > 1 ? fb_w - 1 : 1);
+                float r = (ci == 1 ? 10.0f : (ci == 2 ? 12.0f : 18.0f)) + 30.0f * ny + 16.0f * sinf(nx * 3.14159f) * (1.0f - ny * 0.4f);
+                float g = (ci == 1 ? 18.0f : (ci == 2 ? 22.0f : 14.0f)) + 19.0f * ny + 12.0f * (1.0f - nx) * ny;
+                float b = (ci == 1 ? 42.0f : (ci == 2 ? 36.0f : 32.0f)) + 36.0f * (1.0f - ny * 0.5f) + 22.0f * nx * (1.0f - ny);
+
+                float dx1 = nx - 0.78f, dy1 = ny - 0.26f;
+                float d1 = expf(-(dx1 * dx1 * 7.0f + dy1 * dy1 * 12.0f));
+                r += d1 * orb1_rgb[ci][0]; g += d1 * orb1_rgb[ci][1]; b += d1 * orb1_rgb[ci][2];
+
+                float dx2 = nx - 0.22f, dy2 = ny - 0.62f;
+                float d2 = expf(-(dx2 * dx2 * 6.0f + dy2 * dy2 * 10.0f));
+                r += d2 * orb2_rgb[ci][0]; g += d2 * orb2_rgb[ci][1]; b += d2 * orb2_rgb[ci][2];
+
+                float dx3 = nx - 0.68f, dy3 = ny - 0.85f;
+                float d3 = expf(-(dx3 * dx3 * 8.0f + dy3 * dy3 * 16.0f));
+                r += d3 * orb3_rgb[ci][0]; g += d3 * orb3_rgb[ci][1]; b += d3 * orb3_rgb[ci][2];
+
+                float wave = sinf(nx * 5.2f + ny * 2.1f) * 0.5f + 0.5f;
+                float band = expf(-powf((ny - (0.48f + 0.10f * sinf(nx * 4.0f))), 2.0f) * 90.0f);
+                r += band * wave * 40.0f;
+                g += band * wave * 24.0f;
+                b += band * wave * 40.0f;
+
+                int ir = (int)(r * br); if (ir > 255) ir = 255; if (ir < 0) ir = 0;
+                int ig = (int)(g * br); if (ig > 255) ig = 255; if (ig < 0) ig = 0;
+                int ib = (int)(b * br); if (ib > 255) ib = 255; if (ib < 0) ib = 0;
+                wallpaper[y * fb_w + x] = 0xFF000000u | ((uint32_t)ir << 16) | ((uint32_t)ig << 8) | (uint32_t)ib;
+            }
         }
     }
 
@@ -1631,6 +1778,8 @@ static void draw_terminal_body(Window *w) {
     reset_clip();
 }
 
+#include "macos_icons.h"
+
 static const char *finder_sb_names[7] = {
     "Mochi HD", "Applications", "Home", "Shaders", "Fonts", "Firmware", "Temp"
 };
@@ -1655,8 +1804,9 @@ static void draw_files_body(Window *w) {
     for (int i = 0; i < 7; i++) {
         int ry = sb_y + 30 + i * 26;
         bool cur = (strcmp(fm_path, finder_sb_paths[i]) == 0);
-        if (cur) fill_rounded_rect(sb_x + 6, ry, sb_w - 12, 22, 5, 0x55F9A8C9u);
-        draw_text(sb_x + 12, ry + 3, finder_sb_names[i], cur ? COL_TEXT_HI : COL_TEXT_MID);
+        if (cur) fill_rounded_rect(sb_x + 6, ry, sb_w - 12, 22, 5, 0x55F48C58u);
+        draw_mini_folder_icon(sb_x + 10, ry + 4, (i == 1));
+        draw_text(sb_x + 30, ry + 3, finder_sb_names[i], cur ? COL_TEXT_HI : COL_TEXT_MID);
     }
 
     /* Directory listing pane */
@@ -1672,12 +1822,20 @@ static void draw_files_body(Window *w) {
         DirEntry *e = &fm_entries[idx];
         int ry = list_y + 6 + i * row_h;
         if (idx == fm_selected) {
-            fill_rounded_rect(list_x + 4, ry, list_w - 8, row_h - 2, 5, 0x55F9A8C9u);
+            fill_rounded_rect(list_x + 4, ry, list_w - 8, row_h - 2, 5, 0x55F48C58u);
         }
-        uint32_t col = e->is_dir ? COL_LAVENDER : (e->is_link ? COL_MINT : COL_TEXT_HI);
+        size_t nl = strlen(e->name);
+        bool is_app = e->is_dir && nl > 4 &&
+                      tolower((unsigned char)e->name[nl - 4]) == '.' &&
+                      tolower((unsigned char)e->name[nl - 3]) == 'a' &&
+                      tolower((unsigned char)e->name[nl - 2]) == 'p' &&
+                      tolower((unsigned char)e->name[nl - 1]) == 'p';
+        if (e->is_dir) draw_mini_folder_icon(list_x + 10, ry + 4, is_app);
+        else draw_mini_doc_icon(list_x + 10, ry + 4, e->is_link);
+        uint32_t col = is_app ? 0xFFF48C58u : (e->is_dir ? COL_LAVENDER : (e->is_link ? COL_MINT : COL_TEXT_HI));
         char label[64];
-        snprintf(label, sizeof(label), "%s %.26s", e->is_dir ? "[D]" : "   ", e->name);
-        draw_text(list_x + 10, ry + 3, label, col);
+        snprintf(label, sizeof(label), "%.26s", e->name);
+        draw_text(list_x + 30, ry + 3, label, col);
         if (!e->is_dir && e->size > 0) {
             char sz[24];
             if (e->size >= 1048576) snprintf(sz, sizeof(sz), "%.1fM", (double)e->size / 1048576.0);
@@ -1712,13 +1870,10 @@ static void draw_system_body(Window *w) {
     int bx = w->x + 1, by = w->y + TITLEBAR_H, bw = w->w - 2, bh = w->h - TITLEBAR_H - 1;
     set_clip(bx + 14, by + 10, bw - 28, bh - 20);
 
-    /* Sakura Mochi emblem + OS title */
-    draw_circle(bx + 42, by + 40, 22, 0x40F9A8C9u);
-    draw_circle(bx + 42, by + 40, 14, COL_SAKURA);
-    draw_circle(bx + 37, by + 38, 2, 0xFF171321u);
-    draw_circle(bx + 47, by + 38, 2, 0xFF171321u);
-    draw_text(bx + 76, by + 20, sys_stats.os_pretty, COL_TEXT_HI);
-    draw_text(bx + 76, by + 40, "Native Framebuffer Desktop", COL_SAKURA);
+    /* Golden Gate / MochiOS icon badge + edition title */
+    draw_macos_app_icon(APP_SYSTEM, bx + 18, by + 16, 48);
+    draw_text(bx + 78, by + 20, sys_stats.os_pretty, COL_TEXT_HI);
+    draw_text(bx + 78, by + 40, "Golden Gate Edition  |  macOS Shell", (wall_theme == 0) ? 0xFFF48C58u : COL_SAKURA);
 
     int y = by + 76;
     char line[256];
@@ -1923,7 +2078,8 @@ static void draw_window(int idx) {
     }
 
     /* Outer subtle border + bottom-right resize grip */
-    stroke_rounded_rect(w->x, w->y, w->w, w->h, 12, (focused_win == idx) ? 0x62F9A8C9u : 0x34FFFFFFu);
+    uint32_t focus_bdr = (theme_accent() & 0x00FFFFFFu) | 0x72000000u;
+    stroke_rounded_rect(w->x, w->y, w->w, w->h, 12, (focused_win == idx) ? focus_bdr : 0x34FFFFFFu);
     if (!w->maximized) {
         for (int g = 0; g < 3; g++) {
             int gx0 = w->x + w->w - 13 + g * 4;
@@ -1934,11 +2090,21 @@ static void draw_window(int idx) {
         }
     }
 
-    /* Traffic-light buttons */
+    /* Traffic-light buttons with macOS hover glyphs (x, -, +) */
     int ty = w->y + TITLEBAR_H / 2;
+    bool tl_hov = (mouse_x >= w->x + 10 && mouse_x <= w->x + 66 &&
+                   mouse_y >= w->y + 4  && mouse_y <= w->y + TITLEBAR_H - 4);
     draw_circle(w->x + 18, ty, 6, COL_TRAFFIC_RED);
     draw_circle(w->x + 38, ty, 6, COL_TRAFFIC_YEL);
     draw_circle(w->x + 58, ty, 6, COL_TRAFFIC_GRN);
+    if (tl_hov) {
+        uint32_t gc = 0xFF4A1814u;
+        draw_line_bresenham(w->x + 15, ty - 3, w->x + 21, ty + 3, gc);
+        draw_line_bresenham(w->x + 21, ty - 3, w->x + 15, ty + 3, gc);
+        fill_rect(w->x + 35, ty, 7, 1, 0xFF5A3E08u);
+        fill_rect(w->x + 55, ty, 7, 1, 0xFF0C4814u);
+        fill_rect(w->x + 58, ty - 3, 1, 7, 0xFF0C4814u);
+    }
 
     /* Centered window title */
     int tw = ui_text_width(w->title);
@@ -1953,25 +2119,26 @@ static void draw_window(int idx) {
 static void draw_menubar(void) {
     fill_frosted_rect(0, 0, fb_w, MENUBAR_H, 0, 0xB8181224u);
 
-    /* Left: Mochi emblem + MochiOS + Active App + File/Edit/View/Window menus */
-    if (active_menu == 0) fill_rounded_rect(6, 3, 92, 24, 6, 0x55F9A8C9u);
-    draw_circle(16, 15, 6, COL_SAKURA);
-    draw_text(28, 7, "MochiOS", COL_TEXT_HI);
+    /* Left: Golden Gate / Mochi emblem + MochiOS + Active App + File/Edit/View/Window menus */
+    uint32_t acc_hl = (theme_accent() & 0x00FFFFFFu) | 0x55000000u;
+    if (active_menu == 0) fill_rounded_rect(6, 3, 92, 24, 6, acc_hl);
+    draw_menubar_emblem(17, 15);
+    draw_text(29, 7, "MochiOS", COL_TEXT_HI);
 
     const char *active_name = (focused_win >= 0 && wins[focused_win].open)
         ? starter_apps[focused_win].name : "Desktop";
     set_clip(104, 0, 156, MENUBAR_H);
-    draw_text(106, 7, active_name, COL_SAKURA);
+    draw_text(106, 7, active_name, theme_accent());
     reset_clip();
 
     for (int m = 1; m < 5; m++) {
         if (active_menu == m) {
-            fill_rounded_rect(top_menus[m].x0 - 4, 3, top_menus[m].x1 - top_menus[m].x0 + 6, 24, 6, 0x55F9A8C9u);
+            fill_rounded_rect(top_menus[m].x0 - 4, 3, top_menus[m].x1 - top_menus[m].x0 + 6, 24, 6, acc_hl);
         }
         draw_text(top_menus[m].x0, 7, top_menus[m].label, COL_TEXT_HI);
     }
 
-    /* Right: Live RAM + Search + Control Center + Live Clock */
+    /* Right: Live RAM + Search icon + Control Center icon + Live Clock */
     time_t now = time(NULL);
     struct tm *tm_now = localtime(&now);
     char clk[32];
@@ -1987,10 +2154,12 @@ static void draw_menubar(void) {
     get_menubar_right_layout(clk, ram_str, &x_ram, &x_sr, &x_cc, &x_clk);
 
     draw_text(x_ram, 7, ram_str, COL_TEXT_DIM);
-    if (spotlight_open) fill_rounded_rect(x_sr - 6, 3, ui_text_width("Search") + 12, 24, 6, 0x55F9A8C9u);
-    draw_text(x_sr, 7, "Search", COL_TEXT_MID);
-    if (control_center_open) fill_rounded_rect(x_cc - 6, 3, ui_text_width("Control") + 12, 24, 6, 0x55F9A8C9u);
-    draw_text(x_cc, 7, "Control", COL_MINT);
+    if (spotlight_open) fill_rounded_rect(x_sr - 6, 3, ui_text_width("Search") + 28, 24, 6, acc_hl);
+    draw_menubar_search_icon(x_sr, 8, COL_TEXT_HI);
+    draw_text(x_sr + 17, 7, "Search", COL_TEXT_MID);
+    if (control_center_open) fill_rounded_rect(x_cc - 6, 3, ui_text_width("Control") + 28, 24, 6, acc_hl);
+    draw_menubar_cc_icon(x_cc, 8, COL_MINT);
+    draw_text(x_cc + 18, 7, "Control", COL_MINT);
     draw_text(x_clk, 7, clk, COL_TEXT_HI);
 
     draw_active_menu_dropdown();
@@ -2035,16 +2204,16 @@ static void draw_dock(void) {
         int ix = dx + 12 + i * 50;
         int iy = dy + 9;
         bool hover = (mouse_x >= ix && mouse_x < ix + 42 && mouse_y >= iy && mouse_y < iy + 42);
-        int lift = hover ? -6 : 0;
+        int lift = hover ? -7 : 0;
 
-        fill_rounded_rect(ix, iy + lift, 42, 42, 11, dock_slots[i].color);
-        stroke_rounded_rect(ix, iy + lift, 42, 42, 11, hover ? COL_SAKURA : 0x50FFFFFFu);
-        int gw = ui_text_width(dock_slots[i].glyph);
-        draw_text(ix + (42 - gw) / 2, iy + lift + 13, dock_slots[i].glyph, COL_TEXT_HI);
+        draw_macos_app_icon(dock_slots[i].app_idx, ix, iy + lift, 42);
+        if (hover) {
+            stroke_rounded_rect(ix, iy + lift, 42, 42, 10, theme_accent());
+        }
 
         int aidx = dock_slots[i].app_idx;
         if (aidx >= 0 && aidx < APP_COUNT && wins[aidx].open) {
-            draw_circle(ix + 21, dy + dh - 5, 2, (focused_win == aidx) ? COL_SAKURA : COL_TEXT_MID);
+            draw_circle(ix + 21, dy + dh - 5, 2, (focused_win == aidx) ? theme_accent() : COL_TEXT_MID);
         }
         if (hover) {
             int lw = ui_text_width(dock_slots[i].label) + 16;
@@ -2282,7 +2451,7 @@ static void render_dirty(void) {
         }
 
         if (control_center_open) {
-            int cw = 324, ch = 356;
+            int cw = 348, ch = 356;
             int cx = fb_w - cw - 12, cy = MENUBAR_H + 8;
             if (rect_intersects(cx - 16, cy - 8, cx + cw + 16, cy + ch + 20, rx0, ry0, rx1, ry1)) {
                 draw_control_center();
@@ -2994,10 +3163,11 @@ int main(void) {
     render_frame();
 
     /* Announce ready status on serial/stdout for diagnostics & CI verification */
-    printf("MOCHI_DESKTOP_READY %dx%d@%dbpp (%.16s) font=%s shader=%s apps=%d+%d\n",
+    printf("MOCHI_DESKTOP_READY %dx%d@%dbpp (%.16s) font=%s shader=%s theme=%s icons=macos-full apps=%d+%d\n",
            fb_w, fb_h, (int)vinfo.bits_per_pixel, finfo.id,
            active_font_name(),
            glass_u.loaded_glsl ? "liquid_glass.frag.glsl" : "builtin",
+           wall_theme_names[wall_theme],
            APP_COUNT, custom_app_count);
     fflush(stdout);
 

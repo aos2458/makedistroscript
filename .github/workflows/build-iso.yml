@@ -287,8 +287,8 @@ jobs:
             echo "ERROR: mochi-desktop did not load /System/Library/Shaders/liquid_glass.frag.glsl!" >&2
             exit 1
           fi
-          if ! printf '%s\n' "${CLEAN_LOG}" | grep -Eq "apps=10\+[0-9]+"; then
-            echo "ERROR: mochi-desktop did not report 10 built-in starter apps in MOCHI_DESKTOP_READY!" >&2
+          if ! printf '%s\n' "${CLEAN_LOG}" | grep -Eq "theme=Golden Gate icons=macos-full apps=10\+[0-9]+"; then
+            echo "ERROR: mochi-desktop did not report Golden Gate theme + macOS full icons + 10 starter apps!" >&2
             exit 1
           fi
           echo "${QEMU_BIN} live boot + fastfetch + mochi-desktop framebuffer smoke test PASSED ✓"

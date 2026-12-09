@@ -22,21 +22,33 @@ static void show_toast(const char *msg) {
     mark_dirty_full();
 }
 
-/* ─── Wallpaper Theme Names (4 Procedural Themes) ─────────────────────────── */
-#define WALL_THEME_COUNT 4
+/* ─── Wallpaper Theme Names (5 Procedural Themes — Golden Gate Default) ──── */
+#define WALL_THEME_COUNT 5
 static const char *wall_theme_names[WALL_THEME_COUNT] = {
-    "Twilight Sakura", "Midnight Ocean", "Aurora Mint", "Obsidian Rose"
+    "Golden Gate", "Twilight Sakura", "Midnight Ocean", "Aurora Mint", "Obsidian Rose"
 };
 static const char *wall_theme_short[WALL_THEME_COUNT] = {
-    "Sakura", "Ocean", "Aurora", "Obsidian"
+    "Golden", "Sakura", "Ocean", "Aurora", "Obsidian"
 };
+
+static uint32_t theme_accent(void) {
+    static const uint32_t acc[WALL_THEME_COUNT] = {
+        0xFFF48C58u, /* Golden Gate International Orange-Gold */
+        0xFFF9A8C9u, /* Twilight Sakura */
+        0xFF6AB8FFu, /* Midnight Ocean */
+        0xFF6CE0C0u, /* Aurora Mint */
+        0xFFEA72A2u  /* Obsidian Rose */
+    };
+    int th = (wall_theme >= 0 && wall_theme < WALL_THEME_COUNT) ? wall_theme : 0;
+    return acc[th];
+}
 
 static void set_wallpaper_theme(int theme_idx) {
     if (theme_idx < 0 || theme_idx >= WALL_THEME_COUNT) theme_idx = 0;
     wall_theme = theme_idx;
     render_wallpaper();
     char msg[80];
-    snprintf(msg, sizeof(msg), "Wallpaper: %s", wall_theme_names[wall_theme]);
+    snprintf(msg, sizeof(msg), "Theme: %s", wall_theme_names[wall_theme]);
     show_toast(msg);
 }
 
@@ -315,39 +327,42 @@ static void draw_settings_body(Window *w) {
         }
         draw_text(px + 16, py + 236, "Drop licensed SF-Pro.ttf in /System/Library/Fonts/Custom/", COL_TEXT_DIM);
     } else if (settings_tab == 2) {
-        draw_text(px + 16, py + 16, "Desktop Wallpaper Themes", COL_SAKURA);
-        draw_text(px + 16, py + 42, "Procedural GLSL-parity gradients (re-blurs live):", COL_TEXT_MID);
+        draw_text(px + 16, py + 16, "Desktop Wallpaper & Theme Edition", theme_accent());
+        draw_text(px + 16, py + 42, "Procedural GLSL-parity themes (re-blurs live):", COL_TEXT_MID);
         static const uint32_t theme_swatches[WALL_THEME_COUNT] = {
-            0xFF9E4A76u, 0xFF285C8Fu, 0xFF2B7A6Eu, 0xFF6B2D5Cu
+            0xFFE0533Cu, 0xFF9E4A76u, 0xFF285C8Fu, 0xFF2B7A6Eu, 0xFF6B2D5Cu
         };
         for (int i = 0; i < WALL_THEME_COUNT; i++) {
-            int ry = py + 74 + i * 40;
+            int ry = py + 72 + i * 36;
             bool sel = (wall_theme == i);
-            fill_rounded_rect(px + 16, ry, pw - 32, 32, 7, sel ? 0x55F9A8C9u : COL_PANEL_BG);
-            stroke_rounded_rect(px + 16, ry, pw - 32, 32, 7, sel ? COL_SAKURA : COL_BORDER);
-            draw_circle(px + 34, ry + 16, 8, theme_swatches[i]);
-            draw_text(px + 52, ry + 8, wall_theme_names[i], COL_TEXT_HI);
+            fill_rounded_rect(px + 16, ry, pw - 32, 30, 7, sel ? 0x55F48C58u : COL_PANEL_BG);
+            stroke_rounded_rect(px + 16, ry, pw - 32, 30, 7, sel ? theme_accent() : COL_BORDER);
+            draw_circle(px + 34, ry + 15, 8, theme_swatches[i]);
+            draw_text(px + 52, ry + 7, wall_theme_names[i], COL_TEXT_HI);
+            if (i == 0) draw_text(px + pw - 118, ry + 7, "Edition", COL_CREAM);
         }
     } else {
-        draw_text(px + 16, py + 16, "MochiOS System Information", COL_SAKURA);
+        draw_text(px + 16, py + 16, "MochiOS Golden Gate — System Info", theme_accent());
         char line[160];
         draw_text(px + 16, py + 48, "OS:", COL_TEXT_DIM);
         draw_text(px + 106, py + 48, sys_stats.os_pretty, COL_TEXT_HI);
-        draw_text(px + 16, py + 74, "Kernel:", COL_TEXT_DIM);
-        draw_text(px + 106, py + 74, sys_stats.kernel_rel, COL_TEXT_HI);
-        draw_text(px + 16, py + 100, "CPU:", COL_TEXT_DIM);
-        draw_text(px + 106, py + 100, sys_stats.cpu_model, COL_TEXT_HI);
+        draw_text(px + 16, py + 74, "Edition:", COL_TEXT_DIM);
+        draw_text(px + 106, py + 74, "Golden Gate (macOS Full Icon Suite)", theme_accent());
+        draw_text(px + 16, py + 100, "Kernel:", COL_TEXT_DIM);
+        draw_text(px + 106, py + 100, sys_stats.kernel_rel, COL_TEXT_HI);
+        draw_text(px + 16, py + 126, "CPU:", COL_TEXT_DIM);
+        draw_text(px + 106, py + 126, sys_stats.cpu_model, COL_TEXT_HI);
         snprintf(line, sizeof(line), "%dx%d @ %dbpp (%.16s)", fb_w, fb_h, (int)vinfo.bits_per_pixel, finfo.id);
-        draw_text(px + 16, py + 126, "Display:", COL_TEXT_DIM);
-        draw_text(px + 106, py + 126, line, COL_CREAM);
+        draw_text(px + 16, py + 152, "Display:", COL_TEXT_DIM);
+        draw_text(px + 106, py + 152, line, COL_CREAM);
         snprintf(line, sizeof(line), "%d firmware blobs (/lib/firmware)", sys_stats.fw_files);
-        draw_text(px + 16, py + 152, "Firmware:", COL_TEXT_DIM);
-        draw_text(px + 106, py + 152, line, COL_LAVENDER);
+        draw_text(px + 16, py + 178, "Firmware:", COL_TEXT_DIM);
+        draw_text(px + 106, py + 178, line, COL_LAVENDER);
         snprintf(line, sizeof(line), "/Applications (%d built-in + %d custom .app)", APP_COUNT, custom_app_count);
-        draw_text(px + 16, py + 178, "Apps:", COL_TEXT_DIM);
-        draw_text(px + 106, py + 178, line, COL_MINT);
-        draw_text(px + 16, py + 206, "CLI Starter:", COL_TEXT_DIM);
-        draw_text(px + 106, py + 206, "/usr/bin/open -a <App>  (/run/mochi-desktop.ctl)", COL_SAKURA);
+        draw_text(px + 16, py + 204, "Apps:", COL_TEXT_DIM);
+        draw_text(px + 106, py + 204, line, COL_MINT);
+        draw_text(px + 16, py + 230, "CLI Starter:", COL_TEXT_DIM);
+        draw_text(px + 106, py + 230, "/usr/bin/open -a <App>  (/run/mochi-desktop.ctl)", theme_accent());
     }
     reset_clip();
 }
@@ -397,8 +412,8 @@ static void handle_settings_click(Window *w, int x, int y) {
         }
     } else if (settings_tab == 2) {
         for (int i = 0; i < WALL_THEME_COUNT; i++) {
-            int ry = py + 74 + i * 40;
-            if (x >= px + 16 && x < px + pw - 16 && y >= ry && y < ry + 32) {
+            int ry = py + 72 + i * 36;
+            if (x >= px + 16 && x < px + pw - 16 && y >= ry && y < ry + 30) {
                 set_wallpaper_theme(i);
                 return;
             }

@@ -911,12 +911,12 @@ step_mochi_desktop() {
   is_done "mochi-desktop" && { info "Already done — skipping."; return 0; }
   local DESKTOP_SRC=""
   for cand in "${SCRIPT_DIR}/desktop" "${PWD}/desktop"; do
-    if [[ -f "${cand}/mochi-desktop.c" && -f "${cand}/font8x16.h" && -f "${cand}/stb_truetype.h" && -f "${cand}/apps_macos.h" && -f "${cand}/macos_shell.h" ]]; then DESKTOP_SRC="${cand}"; break; fi
+    if [[ -f "${cand}/mochi-desktop.c" && -f "${cand}/font8x16.h" && -f "${cand}/stb_truetype.h" && -f "${cand}/macos_icons.h" && -f "${cand}/apps_macos.h" && -f "${cand}/macos_shell.h" ]]; then DESKTOP_SRC="${cand}"; break; fi
   done
   if [[ -z "${DESKTOP_SRC}" ]]; then
     DESKTOP_SRC="${SOURCES_DIR}/mochi-desktop"; mkdir -p "${DESKTOP_SRC}"
     local BASE_URL="${MOCHI_DESKTOP_RAW_BASE:-https://raw.githubusercontent.com/aos2458/makedistroscript/main/desktop}"
-    for df in mochi-desktop.c font8x16.h stb_truetype.h apps_macos.h macos_shell.h; do
+    for df in mochi-desktop.c font8x16.h stb_truetype.h macos_icons.h apps_macos.h macos_shell.h; do
       wget -qO "${DESKTOP_SRC}/${df}" "${BASE_URL}/${df}"
     done
   fi
