@@ -1917,6 +1917,7 @@ export XDG_STATE_HOME="/root/.local/state"
 export XDG_DATA_DIRS="${SP}/share:/usr/share"
 export XDG_CURRENT_DESKTOP="SphereOS"
 export XDG_SESSION_TYPE="wayland"
+export XDG_VTNR="1"
 export XKB_CONFIG_ROOT="/usr/share/X11/xkb"
 export FONTCONFIG_FILE="/etc/fonts/fonts.conf"
 export LIBGL_ALWAYS_SOFTWARE="1"
@@ -1980,13 +1981,19 @@ if [[ ! -e /dev/dri/card0 ]]; then
   exec /usr/bin/mochi-desktop
 fi
 
-# Start seatd for root DRM master + input access
+# Start seatd for root DRM master + input access (fallback to libseat builtin if socket unavailable)
 if [[ -x "${SP}/bin/seatd" && ! -S "${SEATD_SOCK}" ]]; then
-  "${SP}/bin/seatd" -u 0 -g 0 -l error >/run/seatd.log 2>&1 &
+  "${SP}/bin/seatd" -l info >/run/seatd.log 2>&1 &
   for _ in $(seq 1 40); do
     [[ -S "${SEATD_SOCK}" ]] && break
     sleep 0.05
   done
+fi
+if [[ ! -S "${SEATD_SOCK}" ]]; then
+  echo "[mochi-lacos] seatd socket not ready — switching LIBSEAT_BACKEND=builtin"
+  cat /run/seatd.log 2>/dev/null || true
+  export LIBSEAT_BACKEND="builtin"
+  unset SEATD_SOCK
 fi
 
 INI="${XDG_RUNTIME_DIR}/weston.ini"
@@ -2043,7 +2050,8 @@ WINI
 RC=$?
 
 if [[ ${RC} -ne 0 ]]; then
-  echo "[mochi-lacos] Weston exited with code ${RC} — tail of /run/weston.log:"
+  echo "[mochi-lacos] Weston exited with code ${RC} — logs:"
+  tail -n 30 /run/seatd.log 2>/dev/null || true
   tail -n 30 /run/weston.log 2>/dev/null || true
   tail -n 30 /run/sphere-shell.log 2>/dev/null || true
   if [[ -x /usr/bin/mochi-desktop && -e /dev/fb0 ]]; then
