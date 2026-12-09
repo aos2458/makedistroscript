@@ -1,6 +1,6 @@
 /*
  * MochiOS GLSL Liquid Glass Host Runner (GPLv3)
- * Compiles, links, and executes /System/Library/Shaders/*.glsl on any Linux host
+ * Compiles, links, and executes GLSL shaders in /System/Library/Shaders/ on any Linux host
  * with OpenGL ES 3.0 + EGL (Mesa / KMS-GBM / headless pbuffer).
  *
  * Build (on EGL/GLES3 Linux host):
