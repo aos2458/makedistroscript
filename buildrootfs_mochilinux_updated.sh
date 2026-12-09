@@ -1735,7 +1735,14 @@ step_lacos_sphere() {
   if [[ -z "${LACOS_SRC}" ]]; then
     LACOS_SRC="${SOURCES_DIR}/lacos"
     log "Cloning ${LACOS_REPO} into ${LACOS_SRC}..."
-    git clone --depth 1 "${LACOS_REPO}" "${LACOS_SRC}" >"${BUILD_DIR}/lacos-clone.log" 2>&1
+    if [[ -n "${LACOS_TOKEN:-}" ]]; then
+      local _lacos_b64
+      _lacos_b64="$(printf 'x-access-token:%s' "${LACOS_TOKEN}" | base64 -w0)"
+      git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${_lacos_b64}" \
+        clone --depth 1 "${LACOS_REPO}" "${LACOS_SRC}" >"${BUILD_DIR}/lacos-clone.log" 2>&1
+    else
+      git clone --depth 1 "${LACOS_REPO}" "${LACOS_SRC}" >"${BUILD_DIR}/lacos-clone.log" 2>&1
+    fi
   fi
 
   local BLD="${BUILD_DIR}/lacos"

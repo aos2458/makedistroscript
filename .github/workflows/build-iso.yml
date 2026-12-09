@@ -127,11 +127,21 @@ jobs:
 
       - name: Pre-flight clone & compile-check arizkami/lacos (SphereDesktop)
         if: ${{ inputs.arch == 'x86_64' && inputs.install_lacos == '1' && inputs.script == 'buildrootfs_mochilinux_updated.sh' }}
+        env:
+          LACOS_TOKEN: ${{ secrets.LACOS_TOKEN }}
         run: |
           LACOS_DIR="${{ github.workspace }}/work/sources/lacos"
           mkdir -p "$(dirname "${LACOS_DIR}")"
           if [[ ! -d "${LACOS_DIR}/.git" ]]; then
-            git clone --depth 1 https://github.com/arizkami/lacos.git "${LACOS_DIR}"
+            if [[ -n "${LACOS_TOKEN}" ]]; then
+              AUTH_B64="$(printf 'x-access-token:%s' "${LACOS_TOKEN}" | base64 -w0)"
+              git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+                clone --depth 1 https://github.com/arizkami/lacos.git "${LACOS_DIR}"
+            else
+              echo "ERROR: LACOS_TOKEN secret is not set on this repository (required to clone private repo arizkami/lacos)." >&2
+              echo "Add Settings -> Secrets and variables -> Actions -> LACOS_TOKEN, or run with install_lacos=0." >&2
+              exit 1
+            fi
           fi
           cmake -S "${LACOS_DIR}" -B /tmp/lacos-preflight -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/lacos-preflight --parallel
@@ -173,6 +183,7 @@ jobs:
           BUILD_KERNEL: ${{ inputs.build_kernel }}
           INSTALL_FIRMWARE: ${{ inputs.install_firmware }}
           INSTALL_LACOS: ${{ inputs.install_lacos }}
+          LACOS_TOKEN: ${{ secrets.LACOS_TOKEN }}
           VER_LINUX_FIRMWARE: ${{ inputs.firmware_version }}
           FIRMWARE_COMPRESS: ${{ inputs.firmware_compress }}
           BUILD_ISO: "1"
