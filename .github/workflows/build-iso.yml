@@ -125,24 +125,11 @@ jobs:
           gcc -std=gnu11 -O2 -Wall -Wextra -Werror -o /tmp/mochi-glsl-host-check desktop/mochi-glsl-host.c -lEGL -lGLESv2 -lm
           rm -f /tmp/mochi-glsl-host-check
 
-      - name: Pre-flight clone & compile-check arizkami/lacos (SphereDesktop)
+      - name: Pre-flight compile-check desktop/lacos (SphereDesktop)
         if: ${{ inputs.arch == 'x86_64' && inputs.install_lacos == '1' && inputs.script == 'buildrootfs_mochilinux_updated.sh' }}
-        env:
-          LACOS_TOKEN: ${{ secrets.LACOS_TOKEN }}
         run: |
-          LACOS_DIR="${{ github.workspace }}/work/sources/lacos"
-          mkdir -p "$(dirname "${LACOS_DIR}")"
-          if [[ ! -d "${LACOS_DIR}/.git" ]]; then
-            if [[ -n "${LACOS_TOKEN}" ]]; then
-              AUTH_B64="$(printf 'x-access-token:%s' "${LACOS_TOKEN}" | base64 -w0)"
-              git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-                clone --depth 1 https://github.com/arizkami/lacos.git "${LACOS_DIR}"
-            else
-              echo "ERROR: LACOS_TOKEN secret is not set on this repository (required to clone private repo arizkami/lacos)." >&2
-              echo "Add Settings -> Secrets and variables -> Actions -> LACOS_TOKEN, or run with install_lacos=0." >&2
-              exit 1
-            fi
-          fi
+          LACOS_DIR="${{ github.workspace }}/desktop/lacos"
+          test -f "${LACOS_DIR}/CMakeLists.txt"
           cmake -S "${LACOS_DIR}" -B /tmp/lacos-preflight -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/lacos-preflight --parallel
           ls -lh /tmp/lacos-preflight/sphere-shell /tmp/lacos-preflight/sphere-files /tmp/lacos-preflight/sphere-terminal /tmp/lacos-preflight/sphere-settings

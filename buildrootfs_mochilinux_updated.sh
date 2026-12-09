@@ -1726,7 +1726,7 @@ step_lacos_sphere() {
   done
 
   local LACOS_SRC=""
-  for cand in "${SOURCES_DIR}/lacos" "${SCRIPT_DIR}/lacos" "${SCRIPT_DIR}/../lacos"; do
+  for cand in "${SCRIPT_DIR}/desktop/lacos" "${PWD}/desktop/lacos" "${SOURCES_DIR}/lacos" "${SCRIPT_DIR}/lacos" "${SCRIPT_DIR}/../lacos"; do
     if [[ -f "${cand}/CMakeLists.txt" && -d "${cand}/src/shell" ]]; then
       LACOS_SRC="${cand}"
       break
