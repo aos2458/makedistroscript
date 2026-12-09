@@ -561,6 +561,9 @@ void Display::render(Surface& s) {
     if (westonShell_ && !westonReady_ && s.westonRole_ == 2) {
         westonReady_ = true;
         weston_desktop_shell_desktop_ready(westonShell_);
+        wl_display_flush(display_);
+        fprintf(stderr, "[wl] weston desktop_ready sent\n");
+        fflush(stderr);
     }
 }
 
@@ -624,6 +627,12 @@ void Surface::ensureEgl() {
     if (eglSurface_ != EGL_NO_SURFACE || width_ <= 0 || height_ <= 0) return;
     eglWindow_ = wl_egl_window_create(surface_, width_ * scale_, height_ * scale_);
     eglSurface_ = eglCreateWindowSurface(d_->eglDisplay_, d_->eglConfig_, (EGLNativeWindowType)eglWindow_, nullptr);
+    if (eglSurface_ == EGL_NO_SURFACE) {
+        fprintf(stderr, "[egl] eglCreateWindowSurface failed (err=0x%x, %dx%d)\n",
+                (unsigned)eglGetError(), width_ * scale_, height_ * scale_);
+        fflush(stderr);
+        return;
+    }
     eglMakeCurrent(d_->eglDisplay_, eglSurface_, eglSurface_, d_->eglContext_);
     eglSwapInterval(d_->eglDisplay_, 0);   // pacing comes from wl_surface.frame callbacks
 }

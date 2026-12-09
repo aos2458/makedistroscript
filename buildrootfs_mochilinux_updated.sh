@@ -2009,6 +2009,7 @@ panel-position=top
 locking=false
 animation=none
 close-animation=none
+startup-animation=none
 focus-animation=none
 
 [input-method]
@@ -2022,25 +2023,32 @@ name=Virtual-1
 mode=1280x720
 WINI
 
-# Background watcher: launch starter apps & announce ready once Weston + sphere-shell come up
+# Background watcher: wait until sphere-shell actually renders and sends desktop_ready, then launch apps
 (
   SOCK="wayland-0"
-  for _ in $(seq 1 200); do
+  for _ in $(seq 1 300); do
     [[ -S "${XDG_RUNTIME_DIR}/${SOCK}" ]] && break
     sleep 0.1
   done
-  for _ in $(seq 1 200); do
-    [[ -S "${XDG_RUNTIME_DIR}/sphere-shell-${SOCK}.sock" ]] && break
-    sleep 0.1
+  for _ in $(seq 1 600); do
+    if grep -q "weston desktop_ready sent" /run/sphere-shell.log 2>/dev/null; then
+      break
+    fi
+    sleep 0.2
   done
-  if [[ -S "${XDG_RUNTIME_DIR}/${SOCK}" && -S "${XDG_RUNTIME_DIR}/sphere-shell-${SOCK}.sock" ]]; then
+  if [[ -S "${XDG_RUNTIME_DIR}/${SOCK}" ]] && grep -q "weston desktop_ready sent" /run/sphere-shell.log 2>/dev/null; then
+    sleep 1.0
     WAYLAND_DISPLAY="${SOCK}" "${SP}/bin/sphere-files" >/run/sphere-files.log 2>&1 &
-    sleep 0.6
+    sleep 1.0
     WAYLAND_DISPLAY="${SOCK}" "${SP}/bin/sphere-terminal" >/run/sphere-terminal.log 2>&1 &
-    sleep 1.2
+    sleep 2.0
+    echo "--- /run/sphere-shell.log ---"
+    tail -n 20 /run/sphere-shell.log 2>/dev/null || true
+    echo "--- /run/weston.log (tail) ---"
+    tail -n 15 /run/weston.log 2>/dev/null || true
     echo "LACOS_DESKTOP_READY ${SOCK} (weston+sphere-shell) theme=Golden Gate"
   else
-    echo "[mochi-lacos] Timed out waiting for sphere-shell socket!"
+    echo "[mochi-lacos] Timed out waiting for sphere-shell desktop_ready!"
     echo "--- /run/weston.log ---"
     tail -n 30 /run/weston.log 2>/dev/null || true
     echo "--- /run/sphere-shell.log ---"

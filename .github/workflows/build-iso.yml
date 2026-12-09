@@ -125,7 +125,7 @@ jobs:
           gcc -std=gnu11 -O2 -Wall -Wextra -Werror -o /tmp/mochi-glsl-host-check desktop/mochi-glsl-host.c -lEGL -lGLESv2 -lm
           rm -f /tmp/mochi-glsl-host-check
 
-      - name: Pre-flight compile-check desktop/lacos (SphereDesktop)
+      - name: Pre-flight compile & headless Weston render test for desktop/lacos
         if: ${{ inputs.arch == 'x86_64' && inputs.install_lacos == '1' && inputs.script == 'buildrootfs_mochilinux_updated.sh' }}
         run: |
           LACOS_DIR="${{ github.workspace }}/desktop/lacos"
@@ -133,7 +133,48 @@ jobs:
           cmake -S "${LACOS_DIR}" -B /tmp/lacos-preflight -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/lacos-preflight --parallel
           ls -lh /tmp/lacos-preflight/sphere-shell /tmp/lacos-preflight/sphere-files /tmp/lacos-preflight/sphere-terminal /tmp/lacos-preflight/sphere-settings
-          rm -rf /tmp/lacos-preflight
+
+          # Verify sphere-shell renders cleanly on Weston pixman + llvmpipe (both desktop-shell and screenshot)
+          export XDG_RUNTIME_DIR=/tmp/lacos-xdg
+          mkdir -p "${XDG_RUNTIME_DIR}"
+          chmod 0700 "${XDG_RUNTIME_DIR}"
+          export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=wayland GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=swrast
+          cat > /tmp/lacos-preflight/shell-wrap.sh << 'WEOF'
+          #!/usr/bin/env bash
+          exec /tmp/lacos-preflight/sphere-shell "$@" >>/tmp/lacos-preflight/sphere-shell.log 2>&1
+          WEOF
+          chmod +x /tmp/lacos-preflight/shell-wrap.sh
+          cat > /tmp/lacos-preflight/weston.ini << 'IEOF'
+          [core]
+          idle-time=0
+          require-input=false
+          [shell]
+          client=/tmp/lacos-preflight/shell-wrap.sh
+          panel-position=top
+          locking=false
+          animation=none
+          close-animation=none
+          startup-animation=none
+          focus-animation=none
+          [input-method]
+          path=
+          IEOF
+          weston --backend=headless --renderer=pixman --width=1280 --height=720 \
+            --shell=desktop --config=/tmp/lacos-preflight/weston.ini \
+            --socket=wl-preflight --log=/tmp/lacos-preflight/weston.log &
+          WPID=$!
+          for _ in $(seq 1 150); do
+            grep -q "weston desktop_ready sent" /tmp/lacos-preflight/sphere-shell.log 2>/dev/null && break
+            sleep 0.2
+          done
+          kill "${WPID}" 2>/dev/null || true
+          wait "${WPID}" 2>/dev/null || true
+          echo "=== Preflight sphere-shell.log ==="
+          cat /tmp/lacos-preflight/sphere-shell.log || true
+          echo "=== Preflight weston.log (tail) ==="
+          tail -n 25 /tmp/lacos-preflight/weston.log || true
+          grep -q "weston desktop_ready sent" /tmp/lacos-preflight/sphere-shell.log
+          rm -rf /tmp/lacos-preflight /tmp/lacos-xdg
 
       - name: Restore downloaded source tarballs cache
         id: cache-distfiles
@@ -225,37 +266,20 @@ jobs:
             -monitor unix:/tmp/qemu-mon.sock,server,nowait &
           QPID=$!
 
-          # Wait up to 90s for LACOS_DESKTOP_READY or MOCHI_DESKTOP_READY
-          for _ in $(seq 1 90); do
+          # Wait up to 180s for LACOS_DESKTOP_READY or MOCHI_DESKTOP_READY
+          for _ in $(seq 1 180); do
             if grep -Eq "LACOS_DESKTOP_READY|MOCHI_DESKTOP_READY" "${{ github.workspace }}/iso-out/qemu-boot.log" 2>/dev/null; then
-              sleep 6
+              sleep 4
               break
             fi
             sleep 1
           done
 
-          # Capture framebuffer screenshot via QEMU monitor and convert PPM -> PNG
+          # Capture framebuffer screenshot via QEMU monitor (retry up to 30s for software GL first paint) and convert PPM -> PNG
           python3 - << 'PYEOF'
           import socket, time, struct, zlib, pathlib
-          sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-          try:
-              sock.connect("/tmp/qemu-mon.sock")
-              sock.settimeout(2.0)
-              try: sock.recv(4096)
-              except Exception: pass
-              sock.sendall(b"screendump /tmp/desktop.ppm\n")
-              time.sleep(1.5)
-              sock.sendall(b"quit\n")
-              time.sleep(0.5)
-          except Exception as e:
-              print("monitor err:", e)
-          finally:
-              sock.close()
 
-          ppm_path = pathlib.Path("/tmp/desktop.ppm")
-          if ppm_path.exists():
-              raw = ppm_path.read_bytes()
-              # Parse P6 header
+          def parse_ppm(raw):
               idx = 0
               tokens = []
               while len(tokens) < 4:
@@ -268,22 +292,53 @@ jobs:
                   tokens.append(raw[start:idx].decode())
               idx += 1
               w, h = int(tokens[1]), int(tokens[2])
-              pixels = raw[idx:idx + w * h * 3]
-              # Encode RGB PNG (stdlib only)
+              return w, h, raw[idx:idx + w * h * 3]
+
+          def encode_png(w, h, pixels):
               def chunk(tag, data):
                   return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
               scanlines = b"".join(b"\x00" + pixels[y*w*3:(y+1)*w*3] for y in range(h))
               ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(scanlines, 6)) + chunk(b"IEND", b"")
-              out_png = pathlib.Path("${{ github.workspace }}/iso-out/desktop-screenshot.png")
-              out_png.write_bytes(png)
-              # Verify real RGB desktop rendered (not monochrome VGA text mode)
-              sample_colors = {pixels[i:i+3] for i in range(0, len(pixels), max(3, (w * h // 8000) * 3))}
-              print(f"Captured framebuffer screenshot: {out_png} ({w}x{h}, {len(png)} bytes, {len(sample_colors)} sampled colors)")
-              if w < 800 or h < 600 or len(sample_colors) < 64:
-                  raise SystemExit(f"ERROR: Framebuffer screenshot looks like text mode ({w}x{h}, {len(sample_colors)} colors)!")
-          else:
+              return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(scanlines, 6)) + chunk(b"IEND", b"")
+
+          ppm_path = pathlib.Path("/tmp/desktop.ppm")
+          out_png = pathlib.Path("${{ github.workspace }}/iso-out/desktop-screenshot.png")
+          best = None
+
+          sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          try:
+              sock.connect("/tmp/qemu-mon.sock")
+              sock.settimeout(2.0)
+              try: sock.recv(4096)
+              except Exception: pass
+              for attempt in range(1, 11):
+                  if ppm_path.exists():
+                      ppm_path.unlink()
+                  sock.sendall(b"screendump /tmp/desktop.ppm\n")
+                  time.sleep(2.5)
+                  if ppm_path.exists() and ppm_path.stat().st_size > 1000:
+                      w, h, pixels = parse_ppm(ppm_path.read_bytes())
+                      sample_colors = {pixels[i:i+3] for i in range(0, len(pixels), max(3, (w * h // 8000) * 3))}
+                      print(f"Screendump attempt {attempt}: {w}x{h}, {len(sample_colors)} sampled colors")
+                      best = (w, h, pixels, len(sample_colors))
+                      if w >= 800 and h >= 600 and len(sample_colors) >= 64:
+                          break
+                  time.sleep(1.0)
+              sock.sendall(b"quit\n")
+              time.sleep(0.5)
+          except Exception as e:
+              print("monitor err:", e)
+          finally:
+              sock.close()
+
+          if best is None:
               raise SystemExit("ERROR: QEMU screendump /tmp/desktop.ppm was not created!")
+          w, h, pixels, ncolors = best
+          png = encode_png(w, h, pixels)
+          out_png.write_bytes(png)
+          print(f"Captured framebuffer screenshot: {out_png} ({w}x{h}, {len(png)} bytes, {ncolors} sampled colors)")
+          if w < 800 or h < 600 or ncolors < 64:
+              raise SystemExit(f"ERROR: Framebuffer screenshot looks like text mode ({w}x{h}, {ncolors} colors)!")
           PYEOF
 
           kill "${QPID}" 2>/dev/null || true

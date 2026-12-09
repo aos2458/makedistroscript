@@ -236,14 +236,44 @@ Texture Renderer::loadSymbol(const std::string& path, int boxW, int boxH) {
     return t;
 }
 
+// Shared baked wallpaper cache across Renderer instances sharing one GL context
+// (avoids re-baking the procedural Golden Gate shader for PWall, PDock, POverlay).
+struct SharedWallCache {
+    GLuint tex = 0;
+    GLuint fbo = 0;
+    int w = 0;
+    int h = 0;
+    std::string path;
+};
+static SharedWallCache gSharedWall;
+
 // Bakes the wallpaper for the whole screen (not just this surface) so every
 // surface on the output shows the same picture at the same place.
 void Renderer::bakeWallpaper() {
     wallDirty_ = false;
     float sw = sw_ > 0 ? sw_ : w_, sh = sh_ > 0 ? sh_ : h_;
     int bw = std::max(1, (int)std::lround(sw * scale_)), bh = std::max(1, (int)std::lround(sh * scale_));
-    wall_.create(bw, bh);
-    glBindFramebuffer(GL_FRAMEBUFFER, wall_.fbo);
+    if (gSharedWall.tex && gSharedWall.w == bw && gSharedWall.h == bh && gSharedWall.path == wallPath_) {
+        return;
+    }
+    if (!gSharedWall.tex || gSharedWall.w != bw || gSharedWall.h != bh) {
+        if (gSharedWall.fbo) glDeleteFramebuffers(1, &gSharedWall.fbo);
+        if (gSharedWall.tex) glDeleteTextures(1, &gSharedWall.tex);
+        gSharedWall.w = bw;
+        gSharedWall.h = bh;
+        glGenTextures(1, &gSharedWall.tex);
+        glBindTexture(GL_TEXTURE_2D, gSharedWall.tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bw, bh, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &gSharedWall.fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, gSharedWall.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gSharedWall.tex, 0);
+    }
+    gSharedWall.path = wallPath_;
+    glBindFramebuffer(GL_FRAMEBUFFER, gSharedWall.fbo);
     glViewport(0, 0, bw, bh);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
@@ -262,6 +292,7 @@ void Renderer::bakeWallpaper() {
             done = true;
         } else {
             wallPath_.clear();   // unreadable: fall back to the procedural scene
+            gSharedWall.path.clear();
         }
     }
     if (!done) {
@@ -319,11 +350,11 @@ void Renderer::quad(Program& p, const Rect& r) {
 
 void Renderer::drawWallpaper() {
     flush();
-    if (wallDirty_) bakeWallpaper();
+    if (wallDirty_ || !gSharedWall.tex) bakeWallpaper();
     glDisable(GL_BLEND);
     float o = opacity_;
     opacity_ = 1;
-    image({0, 0, sw_ > 0 ? sw_ : w_, sh_ > 0 ? sh_ : h_}, wall_.tex, 0);
+    image({0, 0, sw_ > 0 ? sw_ : w_, sh_ > 0 ? sh_ : h_}, gSharedWall.tex, 0);
     opacity_ = o;
     glEnable(GL_BLEND);
 }
