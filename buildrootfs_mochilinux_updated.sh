@@ -1362,12 +1362,12 @@ step_linux_firmware() {
     fi
   )
 
-  # Expose /lib/firmware -> /System/Library/Kernel/Firmware without duplicating files
+  # Expose /lib/firmware -> /System/Library/Kernel/Firmware via absolute symlinks
+  mkdir -p "${SYSROOT}/lib" "${SYSROOT}/usr/lib"
+  ln -sfn /System/Library/Kernel/Firmware "${SYSROOT}/lib/firmware"
+  ln -sfn /System/Library/Kernel/Firmware "${SYSROOT}/usr/lib/firmware"
   if [[ -d "${SYSROOT}/System/Library/Arch/Standard" ]]; then
-    ln -sfn ../../Kernel/Firmware "${SYSROOT}/System/Library/Arch/Standard/firmware"
-  else
-    mkdir -p "${SYSROOT}/lib"
-    ln -sfn ../System/Library/Kernel/Firmware "${SYSROOT}/lib/firmware"
+    ln -sfn /System/Library/Kernel/Firmware "${SYSROOT}/System/Library/Arch/Standard/firmware"
   fi
 
   local fw_count
@@ -1689,19 +1689,35 @@ PYBUNDLE
     patchelf --set-rpath /opt/sphereos/rt/lib:/opt/sphereos/rt/dri "${elf}" 2>/dev/null || true
   done < <(find "${RT}" -type f -name '*.so*' -print0)
 
-  # Copy XKB keyboard layouts + cursor theme so Weston input & pointer work cleanly
+  # Copy XKB keyboard layouts, libinput device quirks, libwacom data, and cursor theme
   if [[ -d /usr/share/X11/xkb ]]; then
     rm -rf "${SYSROOT}/usr/share/X11/xkb"
     cp -aL /usr/share/X11/xkb "${SYSROOT}/usr/share/X11/xkb"
   fi
+  if [[ -d /usr/share/libinput ]]; then
+    rm -rf "${SYSROOT}/usr/share/libinput"
+    cp -aL /usr/share/libinput "${SYSROOT}/usr/share/libinput"
+  fi
+  if [[ -d /usr/share/libwacom ]]; then
+    rm -rf "${SYSROOT}/usr/share/libwacom"
+    cp -aL /usr/share/libwacom "${SYSROOT}/usr/share/libwacom"
+  fi
+  local CHOSEN_CURSOR="Adwaita"
   for ctheme in Adwaita DMZ-White Yaru; do
     if [[ -d "/usr/share/icons/${ctheme}/cursors" ]]; then
+      CHOSEN_CURSOR="${ctheme}"
       mkdir -p "${SYSROOT}/usr/share/icons/${ctheme}"
       cp -aL "/usr/share/icons/${ctheme}/cursors" "${SYSROOT}/usr/share/icons/${ctheme}/cursors"
       [[ -f "/usr/share/icons/${ctheme}/index.theme" ]] && cp -f "/usr/share/icons/${ctheme}/index.theme" "${SYSROOT}/usr/share/icons/${ctheme}/"
       break
     fi
   done
+  mkdir -p "${SYSROOT}/usr/share/icons/default"
+  cat > "${SYSROOT}/usr/share/icons/default/index.theme" << CURSEOF
+[Icon Theme]
+Name=Default
+Inherits=${CHOSEN_CURSOR}
+CURSEOF
 
   # Wrapper so sphere-shell logs cleanly while keeping /proc/self/exe = /opt/sphereos/bin/sphere-shell
   cat > "${SP}/bin/mochi-sphere-shell" << 'SHELLEOF'
@@ -1727,6 +1743,8 @@ export XDG_CURRENT_DESKTOP="SphereOS"
 export XDG_SESSION_TYPE="wayland"
 export XDG_VTNR="1"
 export XKB_CONFIG_ROOT="/usr/share/X11/xkb"
+export XCURSOR_THEME="Adwaita"
+export XCURSOR_SIZE="24"
 export FONTCONFIG_FILE="/etc/fonts/fonts.conf"
 export LIBGL_ALWAYS_SOFTWARE="1"
 export EGL_PLATFORM="wayland"
@@ -1766,24 +1784,53 @@ E:TAGS=:seat:master-of-seat:
 UDEVCARD
 done
 
+# Seed accurate udev input tags using evdev capability bitmasks (matching udev-builtin-input_id)
+ev_has_bits() {
+  local line="$1" word_idx="$2" mask="$3"
+  local -a arr
+  read -r -a arr <<< "${line}"
+  local n=${#arr[@]}
+  (( word_idx < n )) || return 1
+  local w="${arr[$((n - 1 - word_idx))]}"
+  [[ -n "${w}" ]] || return 1
+  (( (0x${w} & mask) != 0 ))
+}
+
 for ev in /sys/class/input/event*; do
   [[ -r "${ev}/dev" ]] || continue
   devnum="$(cat "${ev}/dev")"
+  kcap="$(cat "${ev}/device/capabilities/key" 2>/dev/null || echo 0)"
+  rcap="$(cat "${ev}/device/capabilities/rel" 2>/dev/null || echo 0)"
+  acap="$(cat "${ev}/device/capabilities/abs" 2>/dev/null || echo 0)"
   {
     echo "E:ID_INPUT=1"
     echo "E:ID_SEAT=seat0"
-    if [[ -r "${ev}/device/capabilities/key" ]]; then
-      kcap="$(cat "${ev}/device/capabilities/key")"
-      [[ "${kcap}" != "0" ]] && echo "E:ID_INPUT_KEYBOARD=1"
+    is_kbd=0; is_mouse=0; is_touchpad=0; is_touchscreen=0; is_tablet=0; is_key=0
+    # KEY_Q..KEY_P (bits 16..25 in word 0) => real keyboard
+    if ev_has_bits "${kcap}" 0 0x3ff0000; then
+      is_kbd=1; is_key=1
+    elif [[ "${kcap}" != "0" ]]; then
+      is_key=1
     fi
-    if [[ -r "${ev}/device/capabilities/rel" ]]; then
-      rcap="$(cat "${ev}/device/capabilities/rel")"
-      [[ "${rcap}" != "0" ]] && echo "E:ID_INPUT_MOUSE=1"
+    # BTN_TOOL_PEN (bit 320 = word 5 bit 0) => drawing tablet
+    if ev_has_bits "${kcap}" 5 0x1; then
+      is_tablet=1
+    # BTN_TOOL_FINGER (bit 325 = word 5 bit 5) + ABS_X/Y => touchpad
+    elif ev_has_bits "${kcap}" 5 0x20 && ev_has_bits "${acap}" 0 0x3; then
+      is_touchpad=1
+    # BTN_TOUCH (bit 330 = word 5 bit 10) without BTN_LEFT => touchscreen
+    elif ev_has_bits "${kcap}" 5 0x400 && ! ev_has_bits "${kcap}" 4 0x10000 && ev_has_bits "${acap}" 0 0x3; then
+      is_touchscreen=1
+    # REL_X/Y or (ABS_X/Y + BTN_LEFT, e.g. QEMU USB Tablet / VMware vmmouse / USB mouse) => mouse pointer
+    elif ev_has_bits "${rcap}" 0 0x3 || (ev_has_bits "${acap}" 0 0x3 && ev_has_bits "${kcap}" 4 0x10000); then
+      is_mouse=1
     fi
-    if [[ -r "${ev}/device/capabilities/abs" ]]; then
-      acap="$(cat "${ev}/device/capabilities/abs")"
-      [[ "${acap}" != "0" ]] && echo "E:ID_INPUT_MOUSE=1" && echo "E:ID_INPUT_TABLET=1"
-    fi
+    (( is_kbd )) && echo "E:ID_INPUT_KEYBOARD=1"
+    (( is_key && !is_mouse && !is_touchpad && !is_touchscreen && !is_tablet )) && echo "E:ID_INPUT_KEY=1"
+    (( is_mouse )) && echo "E:ID_INPUT_MOUSE=1"
+    (( is_touchpad )) && echo "E:ID_INPUT_TOUCHPAD=1"
+    (( is_touchscreen )) && echo "E:ID_INPUT_TOUCHSCREEN=1"
+    (( is_tablet )) && echo "E:ID_INPUT_TABLET=1"
   } > "/run/udev/data/c${devnum}"
 done
 
@@ -1822,6 +1869,8 @@ animation=none
 close-animation=none
 startup-animation=none
 focus-animation=none
+cursor-theme=Adwaita
+cursor-size=24
 
 [input-method]
 path=
@@ -1853,8 +1902,8 @@ WINI
     sleep 1.5
     echo "--- /run/sphere-shell.log ---"
     tail -n 20 /run/sphere-shell.log 2>/dev/null || true
-    echo "--- /run/weston.log (tail) ---"
-    tail -n 15 /run/weston.log 2>/dev/null || true
+    echo "--- /run/weston.log (input + output) ---"
+    grep -E "event[0-9]|libinput|Output|failed|error" /run/weston.log 2>/dev/null | tail -n 30 || true
     echo "LACOS_DESKTOP_READY ${SOCK} (weston+sphere-shell) theme=Golden Gate"
   else
     echo "[mochi-lacos] Timed out waiting for sphere-shell desktop_ready!"
@@ -2230,22 +2279,81 @@ step_build_iso() {
       --enable VIRTIO \
       --enable VIRTIO_PCI \
       --enable VIRTIO_BLK \
+      --enable VIRTIO_NET \
       --enable VIRTIO_INPUT \
       --enable SCSI_VIRTIO \
+      --enable NVME_CORE \
+      --enable BLK_DEV_NVME \
+      --enable MMC \
+      --enable MMC_BLOCK \
+      --enable MMC_SDHCI \
+      --enable MMC_SDHCI_PCI \
       --enable SERIAL_8250 \
       --enable SERIAL_8250_CONSOLE \
       --enable TTY \
       --enable VT \
       --enable VT_CONSOLE \
+      --enable INPUT \
       --enable INPUT_EVDEV \
+      --enable INPUT_MOUSEDEV \
+      --enable INPUT_UINPUT \
+      --enable SERIO \
+      --enable SERIO_I8042 \
+      --enable KEYBOARD_ATKBD \
+      --enable MOUSE_PS2 \
+      --enable MOUSE_PS2_ALPS \
+      --enable MOUSE_PS2_LOGIPS2PP \
+      --enable MOUSE_PS2_SYNAPTICS \
+      --enable MOUSE_PS2_SYNAPTICS_SMBUS \
+      --enable MOUSE_PS2_CYPRESS \
+      --enable MOUSE_PS2_TRACKPOINT \
+      --enable MOUSE_PS2_ELANTECH \
+      --enable MOUSE_PS2_FOCALTECH \
       --enable HID \
       --enable HID_GENERIC \
+      --enable HID_MULTITOUCH \
+      --enable I2C_HID_CORE \
+      --enable I2C_HID_ACPI \
       --enable USB_SUPPORT \
       --enable USB \
+      --enable USB_PCI \
       --enable USB_XHCI_HCD \
+      --enable USB_XHCI_PCI \
       --enable USB_EHCI_HCD \
+      --enable USB_EHCI_PCI \
+      --enable USB_OHCI_HCD \
+      --enable USB_OHCI_HCD_PCI \
       --enable USB_UHCI_HCD \
       --enable USB_HID \
+      --enable USB_STORAGE \
+      --enable USB_UAS \
+      --enable NETDEVICES \
+      --enable ETHERNET \
+      --enable E1000 \
+      --enable E1000E \
+      --enable IGB \
+      --enable R8169 \
+      --enable 8139CP \
+      --enable 8139TOO \
+      --enable USB_NET_DRIVERS \
+      --enable USB_USBNET \
+      --enable USB_NET_CDCETHER \
+      --enable USB_NET_RNDIS_HOST \
+      --enable SOUND \
+      --enable SND \
+      --enable SND_PCM \
+      --enable SND_PCI \
+      --enable SND_HDA \
+      --enable SND_HDA_INTEL \
+      --enable SND_HDA_GENERIC \
+      --enable SND_HDA_CODEC_REALTEK \
+      --enable SND_HDA_CODEC_HDMI \
+      --enable SND_HDA_CODEC_ANALOG \
+      --enable SND_HDA_CODEC_SIGMATEL \
+      --enable SND_HDA_CODEC_CONEXANT \
+      --enable SND_INTEL8X0 \
+      --enable SND_USB \
+      --enable SND_USB_AUDIO \
       --enable FB \
       --enable FB_VESA \
       --enable FRAMEBUFFER_CONSOLE \
@@ -2258,6 +2366,9 @@ step_build_iso() {
       --enable DRM_SIMPLEDRM \
       --enable DRM_BOCHS \
       --enable DRM_VIRTIO_GPU \
+      --enable DRM_QXL \
+      --enable DRM_VMWGFX \
+      --enable DRM_CIRRUS_QEMU \
       --enable EXT4_FS \
       --enable VFAT_FS \
       --enable OVERLAY_FS \

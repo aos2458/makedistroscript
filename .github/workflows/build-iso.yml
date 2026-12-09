@@ -110,6 +110,7 @@ jobs:
             ncurses-bin util-linux libelf-dev libssl-dev parallel rdfind qemu-system-x86 \
             glslang-tools libegl-dev libgles-dev \
             pkg-config ninja-build patchelf weston seatd xkb-data fonts-dejavu-core \
+            libinput-bin libwacom-common adwaita-icon-theme \
             libwayland-dev wayland-protocols libwayland-bin \
             libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev \
             libpng-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libpulse-dev libdrm-dev
@@ -246,6 +247,7 @@ jobs:
             -cdrom "${ISO_FILE}" \
             -boot d \
             -vga std \
+            -usb -device usb-tablet \
             -display none \
             -no-reboot \
             -serial "file:${{ github.workspace }}/iso-out/qemu-boot.log" \
@@ -353,7 +355,23 @@ jobs:
               echo "ERROR: Expected SphereDesktop (lacOS) LACOS_DESKTOP_READY on Weston DRM!" >&2
               exit 1
             fi
-            echo "SphereDesktop (lacOS) booted live on Weston DRM ✓"
+            if printf '%s\n' "${CLEAN_LOG}" | grep -q "failed to create input device"; then
+              echo "ERROR: libinput rejected an input device in weston.log!" >&2
+              exit 1
+            fi
+            if printf '%s\n' "${CLEAN_LOG}" | grep -q "/usr/share/libinput: failed to find data files"; then
+              echo "ERROR: /usr/share/libinput device quirks missing!" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "QEMU QEMU USB Tablet: device is a pointer"; then
+              echo "ERROR: QEMU USB Tablet was not registered as a pointer in Weston!" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "AT Translated Set 2 keyboard: device is a keyboard"; then
+              echo "ERROR: AT keyboard was not registered as a keyboard in Weston!" >&2
+              exit 1
+            fi
+            echo "SphereDesktop (lacOS) + keyboard + USB tablet/mouse drivers verified on Weston DRM ✓"
           fi
           echo "${QEMU_BIN} live boot + fastfetch + SphereDesktop (lacOS) smoke test PASSED ✓"
 

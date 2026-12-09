@@ -558,6 +558,10 @@ void Display::render(Surface& s) {
     wl_callback_add_listener(cb, &kFrame, &s);
     s.framePending_ = true;
     eglSwapBuffers(eglDisplay_, s.eglSurface_);   // attaches + commits
+    if (s.sub_ && westonPanel_ && westonPanel_->surface_) {
+        wl_surface_commit(westonPanel_->surface_);
+        wl_display_flush(display_);
+    }
     if (westonShell_ && !westonReady_ && s.westonRole_ == 2) {
         westonReady_ = true;
         weston_desktop_shell_desktop_ready(westonShell_);
