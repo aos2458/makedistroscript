@@ -68,6 +68,14 @@ on:
           - "none"
           - "zstd"
           - "xz"
+      install_lacos:
+        description: "Build & bundle arizkami/lacos (SphereDesktop Wayland + Weston) on x86_64 (1=yes, 0=skip)"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "0"
 
 jobs:
   build-iso:
@@ -102,7 +110,11 @@ jobs:
             patch help2man autoconf automake libtool diffutils file \
             cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-efi-ia32-bin grub-common \
             ncurses-bin util-linux libelf-dev libssl-dev parallel rdfind qemu-system-x86 \
-            glslang-tools libegl-dev libgles-dev
+            glslang-tools libegl-dev libgles-dev \
+            pkg-config ninja-build patchelf weston seatd xkb-data fonts-dejavu-core \
+            libwayland-dev wayland-protocols libwayland-bin \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev \
+            libpng-dev libgdk-pixbuf-2.0-dev libglib2.0-dev libpulse-dev libdrm-dev
 
       - name: Validate GLSL shaders (glslangValidator) and compile-check mochi-glsl-host
         run: |
@@ -112,6 +124,19 @@ jobs:
           glslangValidator -S frag desktop/shaders/liquid_glass.frag.glsl
           gcc -std=gnu11 -O2 -Wall -Wextra -Werror -o /tmp/mochi-glsl-host-check desktop/mochi-glsl-host.c -lEGL -lGLESv2 -lm
           rm -f /tmp/mochi-glsl-host-check
+
+      - name: Pre-flight clone & compile-check arizkami/lacos (SphereDesktop)
+        if: ${{ inputs.arch == 'x86_64' && inputs.install_lacos == '1' && inputs.script == 'buildrootfs_mochilinux_updated.sh' }}
+        run: |
+          LACOS_DIR="${{ github.workspace }}/work/sources/lacos"
+          mkdir -p "$(dirname "${LACOS_DIR}")"
+          if [[ ! -d "${LACOS_DIR}/.git" ]]; then
+            git clone --depth 1 https://github.com/arizkami/lacos.git "${LACOS_DIR}"
+          fi
+          cmake -S "${LACOS_DIR}" -B /tmp/lacos-preflight -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/lacos-preflight --parallel
+          ls -lh /tmp/lacos-preflight/sphere-shell /tmp/lacos-preflight/sphere-files /tmp/lacos-preflight/sphere-terminal /tmp/lacos-preflight/sphere-settings
+          rm -rf /tmp/lacos-preflight
 
       - name: Restore downloaded source tarballs cache
         id: cache-distfiles
@@ -147,6 +172,7 @@ jobs:
           ENABLE_LTO: ${{ inputs.enable_lto }}
           BUILD_KERNEL: ${{ inputs.build_kernel }}
           INSTALL_FIRMWARE: ${{ inputs.install_firmware }}
+          INSTALL_LACOS: ${{ inputs.install_lacos }}
           VER_LINUX_FIRMWARE: ${{ inputs.firmware_version }}
           FIRMWARE_COMPRESS: ${{ inputs.firmware_compress }}
           BUILD_ISO: "1"
@@ -176,13 +202,16 @@ jobs:
           xorriso -indev "${ISO_FILE}" -lsl /usr/share/mochi-desktop/shaders
           xorriso -indev "${ISO_FILE}" -ls /Applications
           xorriso -indev "${ISO_FILE}" -lsl /usr/bin/open /usr/bin/mochi-app
+          if [[ "${{ inputs.arch }}" == "x86_64" && "${{ inputs.install_lacos }}" == "1" && "${{ inputs.script }}" == "buildrootfs_mochilinux_updated.sh" ]]; then
+            xorriso -indev "${ISO_FILE}" -ls /opt/sphereos/bin
+          fi
 
           QEMU_BIN="qemu-system-x86_64"
           [[ "${{ inputs.arch }}" == "i686" ]] && QEMU_BIN="qemu-system-i386"
           echo "=== ${QEMU_BIN} headless framebuffer + serial boot smoke test ==="
           rm -f /tmp/qemu-mon.sock /tmp/desktop.ppm
           "${QEMU_BIN}" \
-            -m 1024M \
+            -m 2048M \
             -smp 2 \
             -cdrom "${ISO_FILE}" \
             -boot d \
@@ -193,10 +222,10 @@ jobs:
             -monitor unix:/tmp/qemu-mon.sock,server,nowait &
           QPID=$!
 
-          # Wait up to 35s for MOCHI_DESKTOP_READY (or boot completion)
-          for _ in $(seq 1 35); do
-            if grep -q "MOCHI_DESKTOP_READY" "${{ github.workspace }}/iso-out/qemu-boot.log" 2>/dev/null; then
-              sleep 3
+          # Wait up to 60s for LACOS_DESKTOP_READY or MOCHI_DESKTOP_READY
+          for _ in $(seq 1 60); do
+            if grep -Eq "LACOS_DESKTOP_READY|MOCHI_DESKTOP_READY" "${{ github.workspace }}/iso-out/qemu-boot.log" 2>/dev/null; then
+              sleep 4
               break
             fi
             sleep 1
@@ -275,23 +304,27 @@ jobs:
             echo "ERROR: fastfetch live output ('OS:' / 'CPU:') not seen in QEMU boot log!" >&2
             exit 1
           fi
-          if ! printf '%s\n' "${CLEAN_LOG}" | grep -Eq "MOCHI_DESKTOP_READY ([1-9][0-9]{3}|[89][0-9]{2})x[0-9]{3,}@"; then
-            echo "ERROR: mochi-desktop did not report real high-res MOCHI_DESKTOP_READY on hardware framebuffer!" >&2
+          if printf '%s\n' "${CLEAN_LOG}" | grep -q "LACOS_DESKTOP_READY"; then
+            echo "SphereDesktop (arizkami/lacos) booted live on Weston DRM ✓"
+          elif printf '%s\n' "${CLEAN_LOG}" | grep -Eq "MOCHI_DESKTOP_READY ([1-9][0-9]{3}|[89][0-9]{2})x[0-9]{3,}@"; then
+            if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "font=Inter Variable"; then
+              echo "ERROR: mochi-desktop did not load TrueType system font (expected font=Inter Variable)!" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "shader=liquid_glass.frag.glsl"; then
+              echo "ERROR: mochi-desktop did not load /System/Library/Shaders/liquid_glass.frag.glsl!" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "${CLEAN_LOG}" | grep -Eq "theme=Golden Gate icons=macos-full apps=10\+[0-9]+"; then
+              echo "ERROR: mochi-desktop did not report Golden Gate theme + macOS full icons + 10 starter apps!" >&2
+              exit 1
+            fi
+            echo "Native mochi-desktop booted on hardware framebuffer ✓"
+          else
+            echo "ERROR: Neither LACOS_DESKTOP_READY nor MOCHI_DESKTOP_READY appeared in QEMU boot log!" >&2
             exit 1
           fi
-          if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "font=Inter Variable"; then
-            echo "ERROR: mochi-desktop did not load TrueType system font (expected font=Inter Variable)!" >&2
-            exit 1
-          fi
-          if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "shader=liquid_glass.frag.glsl"; then
-            echo "ERROR: mochi-desktop did not load /System/Library/Shaders/liquid_glass.frag.glsl!" >&2
-            exit 1
-          fi
-          if ! printf '%s\n' "${CLEAN_LOG}" | grep -Eq "theme=Golden Gate icons=macos-full apps=10\+[0-9]+"; then
-            echo "ERROR: mochi-desktop did not report Golden Gate theme + macOS full icons + 10 starter apps!" >&2
-            exit 1
-          fi
-          echo "${QEMU_BIN} live boot + fastfetch + mochi-desktop framebuffer smoke test PASSED ✓"
+          echo "${QEMU_BIN} live boot + fastfetch + desktop framebuffer smoke test PASSED ✓"
 
       - name: Copy timing summary into artifact output
         if: always()

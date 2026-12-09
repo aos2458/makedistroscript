@@ -58,6 +58,8 @@ KEEP_DEBUG="${KEEP_DEBUG:-0}"
 BUILD_KERNEL="${BUILD_KERNEL:-0}"
 BUILD_ISO="${BUILD_ISO:-1}"
 BUILD_DESKTOP="${BUILD_DESKTOP:-1}"
+INSTALL_LACOS="${INSTALL_LACOS:-1}"
+LACOS_REPO="${LACOS_REPO:-https://github.com/arizkami/lacos.git}"
 INSTALL_FONTS="${INSTALL_FONTS:-1}"
 CUSTOM_FONTS_DIR="${CUSTOM_FONTS_DIR:-}"
 INSTALL_FIRMWARE="${INSTALL_FIRMWARE:-1}"
@@ -1638,16 +1640,24 @@ San Francisco (SF Pro):
   mochi-desktop automatically detects and loads SF Pro when present.
 EOF
 
+  # Copy monospace TTF from host if present (used by SphereDesktop Terminal)
+  for mf in /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf \
+            /usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf \
+            /usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf; do
+    [[ -f "${mf}" ]] && cp -f "${mf}" "${DEST_F}/" || true
+  done
+
   # Symlink into standard Linux /usr/share/fonts tree
   ln -sfn /System/Library/Fonts "${SYSROOT}/usr/share/fonts/truetype/mochios"
 
-  # Write fontconfig local.conf (default sans-serif stack + SF Pro alias)
+  # Write fontconfig fonts.conf & local.conf (writable /tmp cache + SF Pro & monospace aliases)
   cat > "${SYSROOT}/etc/fonts/local.conf" << 'EOF'
 <?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <fontconfig>
   <dir>/System/Library/Fonts</dir>
   <dir>/System/Library/Fonts/Custom</dir>
+  <cachedir>/tmp/fontconfig</cachedir>
 
   <alias>
     <family>sans-serif</family>
@@ -1655,6 +1665,15 @@ EOF
       <family>Inter</family>
       <family>Google Sans</family>
       <family>Noto Sans</family>
+    </prefer>
+  </alias>
+
+  <alias>
+    <family>monospace</family>
+    <prefer>
+      <family>DejaVu Sans Mono</family>
+      <family>Liberation Mono</family>
+      <family>Inter</family>
     </prefer>
   </alias>
 
@@ -1676,10 +1695,339 @@ EOF
   <alias><family>BlinkMacSystemFont</family><prefer><family>SF Pro</family><family>Inter</family><family>Google Sans</family><family>Noto Sans</family></prefer></alias>
 </fontconfig>
 EOF
+  cp -f "${SYSROOT}/etc/fonts/local.conf" "${SYSROOT}/etc/fonts/fonts.conf"
   cp -f "${SYSROOT}/etc/fonts/local.conf" "${DEST_F}/fonts.conf"
 
   log "System fonts installed ✓ ($(du -sh "${DEST_F}" | cut -f1))"
   mark_done "system-fonts"
+}
+
+# =============================================================================
+#  STEP 22f — Build & Bundle arizkami/lacos (SphereDesktop Wayland + Weston)
+# =============================================================================
+step_lacos_sphere() {
+  if [[ "${INSTALL_LACOS}" != "1" ]]; then
+    info "INSTALL_LACOS=0 — skipping SphereDesktop (lacos) build."
+    return 0
+  fi
+  if [[ "${TARGET_ARCH}" != "x86_64" ]]; then
+    info "TARGET_ARCH=${TARGET_ARCH} — SphereDesktop (lacos) bundle is x86_64-only; skipping."
+    return 0
+  fi
+
+  step "STEP 22f — Building & Bundling SphereDesktop (arizkami/lacos + Weston Wayland runtime)"
+  is_done "lacos-sphere" && { info "Already done — skipping."; return 0; }
+
+  for req in cmake ninja patchelf weston pkg-config wayland-scanner; do
+    if ! command -v "${req}" >/dev/null 2>&1; then
+      warn "Missing host tool '${req}' for SphereDesktop (lacos) — skipping lacos bundle."
+      return 0
+    fi
+  done
+
+  local LACOS_SRC=""
+  for cand in "${SOURCES_DIR}/lacos" "${SCRIPT_DIR}/lacos" "${SCRIPT_DIR}/../lacos"; do
+    if [[ -f "${cand}/CMakeLists.txt" && -d "${cand}/src/shell" ]]; then
+      LACOS_SRC="${cand}"
+      break
+    fi
+  done
+  if [[ -z "${LACOS_SRC}" ]]; then
+    LACOS_SRC="${SOURCES_DIR}/lacos"
+    log "Cloning ${LACOS_REPO} into ${LACOS_SRC}..."
+    git clone --depth 1 "${LACOS_REPO}" "${LACOS_SRC}" >"${BUILD_DIR}/lacos-clone.log" 2>&1
+  fi
+
+  local BLD="${BUILD_DIR}/lacos"
+  mkdir -p "${BLD}"
+  log "Configuring & compiling SphereDesktop (lacos) Release binaries..."
+  cmake -S "${LACOS_SRC}" -B "${BLD}" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/opt/sphereos \
+    >"${BLD}/configure.log" 2>&1
+  cmake --build "${BLD}" --parallel "${JOBS}" >"${BLD}/build.log" 2>&1
+  DESTDIR="${SYSROOT}" cmake --install "${BLD}" >"${BLD}/install.log" 2>&1
+
+  local SP="${SYSROOT}/opt/sphereos"
+  local RT="${SP}/rt"
+  mkdir -p "${RT}/lib" "${RT}/dri" "${RT}/egl_vendor.d" "${SP}/bin" \
+           "${SYSROOT}/usr/lib/x86_64-linux-gnu" "${SYSROOT}/usr/share/X11" "${SYSROOT}/usr/share/icons"
+
+  # Copy Weston & seatd host binaries
+  cp -fL "$(command -v weston)" "${SP}/bin/weston"
+  chmod 0755 "${SP}/bin/weston"
+  if command -v seatd >/dev/null 2>&1; then
+    cp -fL "$(command -v seatd)" "${SP}/bin/seatd"
+    chmod 0755 "${SP}/bin/seatd"
+  fi
+
+  # Copy Weston plugin/backend modules and link them into Weston's compiled-in module directory
+  local moddir modbase
+  for moddir in /usr/lib/x86_64-linux-gnu/libweston-* /usr/lib/x86_64-linux-gnu/weston; do
+    if [[ -d "${moddir}" ]]; then
+      modbase="$(basename "${moddir}")"
+      rm -rf "${RT}/${modbase}"
+      cp -aL "${moddir}" "${RT}/${modbase}"
+      ln -sfn "/opt/sphereos/rt/${modbase}" "${SYSROOT}/usr/lib/x86_64-linux-gnu/${modbase}"
+    fi
+  done
+
+  # Copy Mesa DRI / GBM / GLVND / EGL / Gallium drivers for software llvmpipe + DRM
+  if [[ -d /usr/lib/x86_64-linux-gnu/dri ]]; then
+    for drv in /usr/lib/x86_64-linux-gnu/dri/swrast_dri.so \
+               /usr/lib/x86_64-linux-gnu/dri/kms_swrast_dri.so \
+               /usr/lib/x86_64-linux-gnu/dri/libdril_dri.so \
+               /usr/lib/x86_64-linux-gnu/dri/virtio_gpu_dri.so; do
+      [[ -e "${drv}" ]] && cp -aL "${drv}" "${RT}/dri/" || true
+    done
+  fi
+  if [[ -d /usr/lib/x86_64-linux-gnu/gbm ]]; then
+    mkdir -p "${RT}/gbm"
+    cp -aL /usr/lib/x86_64-linux-gnu/gbm/* "${RT}/gbm/" 2>/dev/null || true
+  fi
+  if [[ -d /usr/share/glvnd/egl_vendor.d ]]; then
+    cp -aL /usr/share/glvnd/egl_vendor.d/* "${RT}/egl_vendor.d/" 2>/dev/null || true
+  fi
+  for ml in /usr/lib/x86_64-linux-gnu/libEGL_mesa.so* \
+            /usr/lib/x86_64-linux-gnu/libGLX_mesa.so* \
+            /usr/lib/x86_64-linux-gnu/libGLESv2.so* \
+            /usr/lib/x86_64-linux-gnu/libglapi.so* \
+            /usr/lib/x86_64-linux-gnu/libgallium*.so* \
+            /usr/lib/x86_64-linux-gnu/libgbm.so*; do
+    [[ -e "${ml}" ]] && cp -aL "${ml}" "${RT}/lib/" 2>/dev/null || true
+  done
+
+  # Copy gdk-pixbuf PNG loader (used by lacos for PNG icons/screenshots)
+  local gpdir
+  gpdir="$(find /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0 -maxdepth 2 -type d -name loaders 2>/dev/null | head -n 1 || true)"
+  if [[ -n "${gpdir}" ]]; then
+    mkdir -p "${RT}/gdk-pixbuf/loaders"
+    cp -aL "${gpdir}"/*.so "${RT}/gdk-pixbuf/loaders/" 2>/dev/null || true
+    if [[ -f "${gpdir}/../loaders.cache" ]]; then
+      sed "s|${gpdir}|/opt/sphereos/rt/gdk-pixbuf/loaders|g" "${gpdir}/../loaders.cache" > "${RT}/gdk-pixbuf/loaders.cache"
+    fi
+  fi
+
+  # Copy host dynamic linker into isolated runtime
+  local HOST_LD
+  HOST_LD="$(readlink -f /lib64/ld-linux-x86-64.so.2 2>/dev/null || readlink -f /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2)"
+  cp -fL "${HOST_LD}" "${RT}/lib/ld-linux-x86-64.so.2"
+  chmod 0755 "${RT}/lib/ld-linux-x86-64.so.2"
+
+  # Recursively resolve and copy all shared libraries needed by SphereOS, Weston, seatd, and Mesa
+  log "Bundling isolated Wayland/EGL/Mesa runtime libraries into /opt/sphereos/rt/lib..."
+  python3 - "${SP}" "${RT}" << 'PYBUNDLE'
+import os, re, shutil, subprocess, sys
+
+sp, rt = sys.argv[1], sys.argv[2]
+rt_lib = os.path.join(rt, "lib")
+seen = set()
+queue = []
+
+for root_dir in [os.path.join(sp, "bin"), rt]:
+    for dp, _, fns in os.walk(root_dir):
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            try:
+                with open(p, "rb") as f:
+                    if f.read(4) == b"\x7fELF":
+                        queue.append(p)
+            except OSError:
+                pass
+
+ldd_re = re.compile(r'^\s*(\S+)\s*=>\s*(\S+)\s*\(0x', re.M)
+while queue:
+    elf = queue.pop()
+    if elf in seen:
+        continue
+    seen.add(elf)
+    try:
+        out = subprocess.check_output(["ldd", elf], stderr=subprocess.DEVNULL, text=True)
+    except Exception:
+        continue
+    for soname, path in ldd_re.findall(out):
+        if not os.path.isfile(path):
+            continue
+        dst = os.path.join(rt_lib, soname)
+        if not os.path.exists(dst):
+            shutil.copy2(os.path.realpath(path), dst)
+            os.chmod(dst, 0o755)
+            queue.append(dst)
+
+print(f"Bundled {len(os.listdir(rt_lib))} runtime libraries in {rt_lib}")
+PYBUNDLE
+
+  # Patch interpreter + RPATH on all SphereOS/Weston/seatd ELFs so they stay 100% ABI-isolated from MochiOS /lib64
+  log "Patching ELF interpreter & RPATH on /opt/sphereos binaries and modules..."
+  local elf
+  for elf in "${SP}/bin/"*; do
+    if [[ -f "${elf}" ]] && head -c 4 "${elf}" 2>/dev/null | grep -q $'\x7fELF'; then
+      patchelf --set-interpreter /opt/sphereos/rt/lib/ld-linux-x86-64.so.2 \
+               --set-rpath /opt/sphereos/rt/lib:/opt/sphereos/rt/dri \
+               "${elf}" 2>/dev/null || true
+    fi
+  done
+  while IFS= read -r -d '' elf; do
+    [[ "$(basename "${elf}")" == "ld-linux-x86-64.so.2" ]] && continue
+    patchelf --set-rpath /opt/sphereos/rt/lib:/opt/sphereos/rt/dri "${elf}" 2>/dev/null || true
+  done < <(find "${RT}" -type f -name '*.so*' -print0)
+
+  # Copy XKB keyboard layouts + cursor theme so Weston input & pointer work cleanly
+  if [[ -d /usr/share/X11/xkb ]]; then
+    rm -rf "${SYSROOT}/usr/share/X11/xkb"
+    cp -aL /usr/share/X11/xkb "${SYSROOT}/usr/share/X11/xkb"
+  fi
+  for ctheme in Adwaita DMZ-White Yaru; do
+    if [[ -d "/usr/share/icons/${ctheme}/cursors" ]]; then
+      mkdir -p "${SYSROOT}/usr/share/icons/${ctheme}"
+      cp -aL "/usr/share/icons/${ctheme}/cursors" "${SYSROOT}/usr/share/icons/${ctheme}/cursors"
+      [[ -f "/usr/share/icons/${ctheme}/index.theme" ]] && cp -f "/usr/share/icons/${ctheme}/index.theme" "${SYSROOT}/usr/share/icons/${ctheme}/"
+      break
+    fi
+  done
+
+  # Write MochiOS live launcher for SphereDesktop (lacos) on Weston DRM with automatic mochi-desktop fallback
+  cat > "${SP}/bin/mochi-lacos-start" << 'LACOSEOF'
+#!/usr/bin/bash
+set -u
+
+SP="/opt/sphereos"
+export HOME="/root"
+export USER="root"
+export XDG_RUNTIME_DIR="/run/user/0"
+export XDG_CONFIG_HOME="/root/.config"
+export XDG_DATA_HOME="/root/.local/share"
+export XDG_STATE_HOME="/root/.local/state"
+export XDG_DATA_DIRS="${SP}/share:/usr/share"
+export XDG_CURRENT_DESKTOP="SphereOS"
+export XDG_SESSION_TYPE="wayland"
+export XKB_CONFIG_ROOT="/usr/share/X11/xkb"
+export FONTCONFIG_FILE="/etc/fonts/fonts.conf"
+export LIBGL_ALWAYS_SOFTWARE="1"
+export GALLIUM_DRIVER="llvmpipe"
+export MESA_LOADER_DRIVER_OVERRIDE="swrast"
+export LIBGL_DRIVERS_PATH="${SP}/rt/dri"
+export GBM_BACKENDS_PATH="${SP}/rt/gbm"
+export __EGL_VENDOR_LIBRARY_DIRS="${SP}/rt/egl_vendor.d"
+export LIBSEAT_BACKEND="seatd"
+export SEATD_SOCK="/run/seatd.sock"
+export SPHEREOS_NO_SYSTEMD="1"
+export SPHEREOS_NO_AUTOSTART="1"
+if [[ -f "${SP}/rt/gdk-pixbuf/loaders.cache" ]]; then
+  export GDK_PIXBUF_MODULE_FILE="${SP}/rt/gdk-pixbuf/loaders.cache"
+fi
+
+mkdir -p "${XDG_RUNTIME_DIR}" /run/udev/data /tmp/fontconfig \
+         /root/.config/sphereos /root/.local/state/sphereos /root/Desktop /root/Documents /root/Downloads
+chmod 0700 "${XDG_RUNTIME_DIR}"
+
+# Seed minimal udev database entries so libudev/libinput/Weston DRM discover card0 + evdev without udevd
+for card in /sys/class/drm/card[0-9]; do
+  [[ -r "${card}/dev" ]] || continue
+  devnum="$(cat "${card}/dev")"
+  cat > "/run/udev/data/c${devnum}" << UDEVCARD
+E:ID_SEAT=seat0
+E:TAGS=:seat:master-of-seat:
+UDEVCARD
+done
+
+for ev in /sys/class/input/event*; do
+  [[ -r "${ev}/dev" ]] || continue
+  devnum="$(cat "${ev}/dev")"
+  {
+    echo "E:ID_INPUT=1"
+    echo "E:ID_SEAT=seat0"
+    if [[ -r "${ev}/device/capabilities/key" ]]; then
+      kcap="$(cat "${ev}/device/capabilities/key")"
+      [[ "${kcap}" != "0" ]] && echo "E:ID_INPUT_KEYBOARD=1"
+    fi
+    if [[ -r "${ev}/device/capabilities/rel" ]]; then
+      rcap="$(cat "${ev}/device/capabilities/rel")"
+      [[ "${rcap}" != "0" ]] && echo "E:ID_INPUT_MOUSE=1"
+    fi
+    if [[ -r "${ev}/device/capabilities/abs" ]]; then
+      acap="$(cat "${ev}/device/capabilities/abs")"
+      [[ "${acap}" != "0" ]] && echo "E:ID_INPUT_MOUSE=1" && echo "E:ID_INPUT_TABLET=1"
+    fi
+  } > "/run/udev/data/c${devnum}"
+done
+
+if [[ ! -e /dev/dri/card0 ]]; then
+  echo "[mochi-lacos] No /dev/dri/card0 found — falling back to /usr/bin/mochi-desktop"
+  exec /usr/bin/mochi-desktop
+fi
+
+# Start seatd for root DRM master + input access
+if [[ -x "${SP}/bin/seatd" && ! -S "${SEATD_SOCK}" ]]; then
+  "${SP}/bin/seatd" -u 0 -g 0 -l error >/run/seatd.log 2>&1 &
+  for _ in $(seq 1 40); do
+    [[ -S "${SEATD_SOCK}" ]] && break
+    sleep 0.05
+  done
+fi
+
+INI="${XDG_RUNTIME_DIR}/weston.ini"
+cat > "${INI}" << WINI
+[core]
+idle-time=0
+require-input=false
+
+[shell]
+client=${SP}/bin/sphere-shell
+panel-position=top
+locking=false
+animation=none
+close-animation=none
+focus-animation=none
+
+[input-method]
+path=
+
+[keyboard]
+keymap_layout=us
+WINI
+
+# Background watcher: launch starter apps & announce ready once Weston + sphere-shell come up
+(
+  SOCK="wayland-0"
+  for _ in $(seq 1 160); do
+    [[ -S "${XDG_RUNTIME_DIR}/${SOCK}" ]] && break
+    sleep 0.1
+  done
+  for _ in $(seq 1 160); do
+    [[ -S "${XDG_RUNTIME_DIR}/sphere-shell-${SOCK}.sock" ]] && break
+    sleep 0.1
+  done
+  if [[ -S "${XDG_RUNTIME_DIR}/${SOCK}" && -S "${XDG_RUNTIME_DIR}/sphere-shell-${SOCK}.sock" ]]; then
+    WAYLAND_DISPLAY="${SOCK}" "${SP}/bin/sphere-files" >/run/sphere-files.log 2>&1 &
+    sleep 0.5
+    WAYLAND_DISPLAY="${SOCK}" "${SP}/bin/sphere-terminal" >/run/sphere-terminal.log 2>&1 &
+    sleep 1.0
+    echo "LACOS_DESKTOP_READY ${SOCK} (weston+sphere-shell) theme=Golden Gate"
+  fi
+) &
+
+"${SP}/bin/weston" --backend=drm --renderer=pixman --tty=1 --shell=desktop \
+  --config="${INI}" --socket=wayland-0 --log=/run/weston.log
+RC=$?
+
+if [[ ${RC} -ne 0 ]]; then
+  echo "[mochi-lacos] Weston exited with code ${RC} — tail of /run/weston.log:"
+  tail -n 30 /run/weston.log 2>/dev/null || true
+  if [[ -x /usr/bin/mochi-desktop && -e /dev/fb0 ]]; then
+    echo "[mochi-lacos] Falling back to /usr/bin/mochi-desktop..."
+    exec /usr/bin/mochi-desktop
+  fi
+fi
+exit ${RC}
+LACOSEOF
+  chmod 0755 "${SP}/bin/mochi-lacos-start"
+  ln -sfn /opt/sphereos/bin/mochi-lacos-start "${SYSROOT}/usr/bin/lacos-desktop"
+
+  log "SphereDesktop (arizkami/lacos) + Weston Wayland runtime complete ✓ ($(du -sh "${SP}" | cut -f1))"
+  mark_done "lacos-sphere"
 }
 
 # =============================================================================
@@ -1809,16 +2157,28 @@ int main(void) {
         }
     }
 
-    if (!has_cmdline_flag("mochi.nogui=1") &&
-        access("/dev/fb0", R_OK | W_OK) == 0 &&
-        access("/usr/bin/mochi-desktop", X_OK) == 0) {
-        pid_t gui = fork();
-        if (gui == 0) {
-            setsid();
-            char *gargv[] = { "/usr/bin/mochi-desktop", NULL };
-            execv(gargv[0], gargv);
-            perror("execv /usr/bin/mochi-desktop");
-            _exit(127);
+    if (!has_cmdline_flag("mochi.nogui=1")) {
+        if (!has_cmdline_flag("mochi.desktop=fb") &&
+            access("/opt/sphereos/bin/mochi-lacos-start", X_OK) == 0 &&
+            access("/dev/dri/card0", R_OK | W_OK) == 0) {
+            pid_t gui = fork();
+            if (gui == 0) {
+                setsid();
+                char *gargv[] = { "/opt/sphereos/bin/mochi-lacos-start", NULL };
+                execv(gargv[0], gargv);
+                perror("execv /opt/sphereos/bin/mochi-lacos-start");
+                _exit(127);
+            }
+        } else if (access("/dev/fb0", R_OK | W_OK) == 0 &&
+                   access("/usr/bin/mochi-desktop", X_OK) == 0) {
+            pid_t gui = fork();
+            if (gui == 0) {
+                setsid();
+                char *gargv[] = { "/usr/bin/mochi-desktop", NULL };
+                execv(gargv[0], gargv);
+                perror("execv /usr/bin/mochi-desktop");
+                _exit(127);
+            }
         }
     }
 
@@ -1856,13 +2216,13 @@ EOF
     log "Stripping debug symbols from sysroot & toolchain (set KEEP_DEBUG=1 to keep)..."
     local tstrip="${TOOLCHAIN_DIR}/bin/${TARGET}-strip"
     if [[ -x "${tstrip}" ]]; then
-      find "${SYSROOT}" -path "${SYSROOT}/System/Library/Kernel/Firmware" -prune -o \
+      find "${SYSROOT}" \( -path "${SYSROOT}/System/Library/Kernel/Firmware" -o -path "${SYSROOT}/opt/sphereos" \) -prune -o \
         -type f -perm -0111 ! -name '*.so*' ! -name '*.o' ! -name '*.a' ! -name 'vmlinuz*' -print0 \
         | xargs -0 -r -P "${JOBS}" "${tstrip}" --strip-unneeded 2>/dev/null || true
-      find "${SYSROOT}" -path "${SYSROOT}/System/Library/Kernel/Firmware" -prune -o \
+      find "${SYSROOT}" \( -path "${SYSROOT}/System/Library/Kernel/Firmware" -o -path "${SYSROOT}/opt/sphereos" \) -prune -o \
         -type f -name '*.so*' ! -name 'ld-*.so*' -print0 \
         | xargs -0 -r -P "${JOBS}" "${tstrip}" --strip-debug 2>/dev/null || true
-      find "${SYSROOT}" -path "${SYSROOT}/System/Library/Kernel/Firmware" -prune -o \
+      find "${SYSROOT}" \( -path "${SYSROOT}/System/Library/Kernel/Firmware" -o -path "${SYSROOT}/opt/sphereos" \) -prune -o \
         -type f -name '*.a' -print0 \
         | xargs -0 -r -P "${JOBS}" "${tstrip}" --strip-debug 2>/dev/null || true
     fi
@@ -1946,7 +2306,7 @@ step_build_iso() {
   #    - For 32-bit x86 (i386/i586/i686) or other non-x86_64 arches: compile a matching native kernel
   local KERNEL_IMG="${SYSROOT}/System/Library/Kernel/vmlinuz"
   local NEED_KERNEL_BUILD="${BUILD_KERNEL}"
-  if [[ "${TARGET_ARCH}" != "x86_64" ]] || [[ ! -f "${KERNEL_IMG}" ]]; then
+  if [[ "${TARGET_ARCH}" != "x86_64" ]] || [[ ! -f "${KERNEL_IMG}" ]] || [[ "${INSTALL_LACOS}" == "1" && -x "${SYSROOT}/opt/sphereos/bin/sphere-shell" ]]; then
     NEED_KERNEL_BUILD="1"
   fi
   if [[ "${NEED_KERNEL_BUILD}" == "1" ]]; then
@@ -1967,6 +2327,10 @@ step_build_iso() {
       --enable DEVTMPFS \
       --enable DEVTMPFS_MOUNT \
       --enable TMPFS \
+      --enable TMPFS_POSIX_ACL \
+      --enable SHMEM \
+      --enable MEMFD_CREATE \
+      --enable UNIX \
       --enable PROC_FS \
       --enable SYSFS \
       --enable ISO9660_FS \
@@ -1990,9 +2354,27 @@ step_build_iso() {
       --enable TTY \
       --enable VT \
       --enable VT_CONSOLE \
+      --enable INPUT_EVDEV \
+      --enable HID \
+      --enable HID_GENERIC \
+      --enable USB_SUPPORT \
+      --enable USB \
+      --enable USB_XHCI_HCD \
+      --enable USB_EHCI_HCD \
+      --enable USB_UHCI_HCD \
+      --enable USB_HID \
       --enable FB \
       --enable FB_VESA \
       --enable FRAMEBUFFER_CONSOLE \
+      --enable SYSFB \
+      --enable SYSFB_SIMPLEFB \
+      --enable DRM \
+      --enable DRM_KMS_HELPER \
+      --enable DRM_FBDEV_EMULATION \
+      --enable DRM_CLIENT_SETUP \
+      --enable DRM_SIMPLEDRM \
+      --enable DRM_BOCHS \
+      --enable DRM_VIRTIO_GPU \
       --enable EXT4_FS \
       --enable VFAT_FS \
       --enable OVERLAY_FS \
@@ -2025,9 +2407,14 @@ set gfxpayload=1280x720x32,1024x768x32,1024x768x24,auto
 set timeout=3
 set default=0
 
-menuentry "${ISO_LABEL} Desktop (Graphical)" {
+menuentry "${ISO_LABEL} SphereDesktop (lacos / Golden Gate)" {
     set gfxpayload=1280x720x32,1024x768x32,1024x768x24,auto
-    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init console=tty0 console=ttyS0,115200
+    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init video=1280x720-32 console=tty0 console=ttyS0,115200
+}
+
+menuentry "${ISO_LABEL} Native Framebuffer Desktop (mochi-desktop)" {
+    set gfxpayload=1280x720x32,1024x768x32,1024x768x24,auto
+    linux /boot/vmlinuz root=/dev/sr0 rootfstype=iso9660 ro init=/init mochi.desktop=fb video=1280x720-32 console=tty0 console=ttyS0,115200
 }
 
 menuentry "${ISO_LABEL} Shell Only (Text / Serial)" {
@@ -2082,6 +2469,7 @@ main() {
   run_step "22c-linux-firmware" step_linux_firmware
   run_step "22d-mochi-desktop"  step_mochi_desktop
   run_step "22e-system-fonts"   step_system_fonts
+  run_step "22f-lacos-sphere"   step_lacos_sphere
   run_step "23-finalize-layout" step_finalize_layout
   run_step "24-artifacts"       step_create_artifacts
   run_step "25-build-iso"       step_build_iso
